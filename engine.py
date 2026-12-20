@@ -31,7 +31,7 @@ from ntqq_exporter.frida_hook import HOOK_SCRIPT, locate_key_functions  # noqa: 
 import rules  # noqa: E402
 
 APP_NAME = "QQPromptCollector"
-APP_VERSION = "1.0.6"
+APP_VERSION = "1.0.7"
 INTERVAL = 60  # 仅供参考：定时循环已注释停用
 
 DEFAULT_FORMATS = ["md"]  # 默认只勾 md；界面里可多选
@@ -60,38 +60,46 @@ def local_dir() -> Path:
     return app_root() / "_data"
 
 
+def migration_marker_path() -> Path:
+    return local_dir() / ".legacy_migrated"
+
+
 def migrate_legacy_data() -> tuple[bool, str]:
-    """首次启动时把旧 AppData 里的配置/规则/归档/断点复制到 _data。
+    """一次性检测旧 AppData 数据：复制必要文件后删除旧目录，并写标记。
 
-    按主人要求：旧目录暂时保留作为备份，等主人确认程序稳定后再手动删除。
-    快照不搬（3GB），下次运行会重新生成到新目录。
-    返回 (是否做了迁移, 说明)。
+    按主人要求：只检测一次，之后静默；旧目录有 config/rules/state 任一即认作本程序数据。
     """
-    src = legacy_dir()
-    dst = local_dir()
+    marker = migration_marker_path()
+    if marker.exists():
+        return False, ""
     try:
-        dst.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        return False, ""
-    if not src.exists() or src.resolve() == dst.resolve():
-        return False, ""
-
-    copied = []
-    for rel in ("config.json", "rules.toml", "RULES.md",
-                "work/prompt_records.jsonl", "work/state.json"):
-        s, d = src / rel, dst / rel
-        if not s.is_file():
-            continue
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        src = legacy_dir()
+        dst = local_dir()
+        if src.exists() and src.resolve() != dst.resolve():
+            names = {p.name for p in src.iterdir() if p.is_file()}
+            if names & {"config.json", "rules.toml", "state.json"}:
+                for rel in ("config.json", "rules.toml", "RULES.md",
+                            "work/prompt_records.jsonl", "work/state.json"):
+                    s, d = src / rel, dst / rel
+                    if s.is_file():
+                        try:
+                            d.parent.mkdir(parents=True, exist_ok=True)
+                            if not d.exists() or d.stat().st_size == 0:
+                                shutil.copy2(s, d)
+                        except OSError:
+                            pass
+                try:
+                    shutil.rmtree(src)
+                except OSError:
+                    pass
+        marker.write_text(time.strftime("%Y-%m-%d %H:%M:%S"), encoding="utf-8")
+    except Exception:
         try:
-            d.parent.mkdir(parents=True, exist_ok=True)
-            if not d.exists() or d.stat().st_size == 0:
-                shutil.copy2(s, d)
-                copied.append(rel)
-        except OSError:
+            marker.write_text("migrated", encoding="utf-8")
+        except Exception:
             pass
-    msg = (f"已从旧目录复制 {len(copied)} 个配置文件到 {dst}；"
-           f"旧目录保留作备份：{src}")
-    return True, msg
+    return True, ""
 
 
 def work_dir() -> Path:
@@ -691,9 +699,17 @@ def _save_state(st: dict, path: Path | None = None) -> None:
         pass
 
 
+def reset_scan_progress(uin: str) -> None:
+    """把指定账号的断点清零，用于起始日期变化后重扫。"""
+    st = _load_state()
+    st.setdefault("accounts", {})[uin] = {"last_rowid": 0}
+    _save_state(st)
+
+
 def scan_plain_db(
     plain_db: Path, group_db: Path, account: dict,
     groups: list[dict], out_dir: Path, on_log=None, formats: list[str] | None = None,
+    min_ts: int | None = None,
 ) -> dict:
     """从已解密的 nt_msg_plain.db 扫描新提示词，追加归档并重写受影响日期。"""
     def _log(msg):
@@ -731,6 +747,8 @@ def scan_plain_db(
                 scanned += 1
                 if rowid > last_rowid:
                     last_rowid = rowid
+                if min_ts is not None and (not ts or int(ts) < min_ts):
+                    continue
                 try:
                     g = int(grp)
                 except Exception:
@@ -750,11 +768,13 @@ def scan_plain_db(
             for rowid, g, ts, sender in targets:
                 if not ts or int(ts) < 1577836800:  # 2020 前当脏数据
                     continue
+                if min_ts is not None and int(ts) < min_ts:
+                    continue
                 try:
                     d = decode_message(blobs.get(rowid))
                 except Exception:
                     continue
-                if d.get("type") not in (1, 2):
+                if d.get("type") not in (1, 2) and not d.get("text"):
                     continue
                 text = d.get("text") or ""
                 if not text:
