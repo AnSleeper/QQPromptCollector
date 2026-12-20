@@ -17,6 +17,8 @@ import threading
 import time
 import traceback
 import webbrowser
+import calendar
+from datetime import date
 from pathlib import Path
 
 import tkinter as tk
@@ -176,6 +178,108 @@ class GroupDialog(ctk.CTkToplevel):
         self.destroy()
 
 
+# ---------------------------------------------------------------- 起始日期日历
+class DatePickerDialog(ctk.CTkToplevel):
+    """小日历：选起始日期（YYYY-MM-DD）；清空=不限日期。"""
+
+    def __init__(self, parent, current: str):
+        super().__init__(parent)
+        self.title("选择起始日期")
+        self.configure(fg_color=C_BG)
+        self.resizable(False, False)
+        self.result = None
+        today = date.today()
+        try:
+            y, m, _d = [int(x) for x in (current or "").split("-")]
+            self.year, self.month = y, m
+        except Exception:
+            self.year, self.month = today.year, today.month
+        self.selected = current or ""
+
+        head = ctk.CTkFrame(self, fg_color="transparent")
+        head.pack(fill="x", padx=14, pady=(12, 6))
+        _small_btn(head, "上个月", self._prev, 68).pack(side="left")
+        self.title_lbl = ctk.CTkLabel(head, text="", font=(FONT, 14, "bold"), text_color=C_FG)
+        self.title_lbl.pack(side="left", expand=True)
+        _small_btn(head, "下个月", self._next, 68).pack(side="right")
+
+        self.grid_frame = ctk.CTkFrame(self, fg_color="transparent")
+        self.grid_frame.pack(fill="both", expand=True, padx=14)
+
+        foot = ctk.CTkFrame(self, fg_color="transparent")
+        foot.pack(fill="x", padx=14, pady=(6, 12))
+        _small_btn(foot, "今天", self._today, 60).pack(side="left")
+        _small_btn(foot, "清空", self._clear, 60).pack(side="left", padx=6)
+        _small_btn(foot, "取消", self._cancel, 60).pack(side="right")
+        ctk.CTkButton(
+            foot, text="确定", command=self._ok, width=70, height=32, corner_radius=8,
+            fg_color=C_ACCENT, hover_color=C_ACCENT_H, text_color="#ffffff", font=(FONT, 12, "bold"),
+        ).pack(side="right", padx=(6, 0))
+
+        self._render(current)
+        self.transient(parent)
+        self.grab_set()
+        parent.update_idletasks()
+        self.geometry("+%d+%d" % (parent.winfo_rootx() + 130, parent.winfo_rooty() + 120))
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+
+    def _render(self, current: str):
+        for w in list(self.grid_frame.winfo_children()):
+            w.destroy()
+        self.title_lbl.configure(text=f"{self.year} 年 {self.month} 月")
+        for i, wd in enumerate(("一", "二", "三", "四", "五", "六", "日")):
+            ctk.CTkLabel(self.grid_frame, text=wd, font=(FONT, 11), text_color=C_SUB,
+                         width=34).grid(row=0, column=i, padx=2, pady=2)
+        selected = self.selected
+        for r, week in enumerate(calendar.monthcalendar(self.year, self.month), start=1):
+            for c, day in enumerate(week):
+                if not day:
+                    continue
+                val = f"{self.year:04d}-{self.month:02d}-{day:02d}"
+                ctk.CTkButton(
+                    self.grid_frame, text=str(day), width=34, height=28, corner_radius=6,
+                    fg_color=C_ACCENT if val == selected else C_BTN,
+                    hover_color=C_ACCENT_H,
+                    text_color="#ffffff" if val == selected else C_FG,
+                    font=(FONT, 11),
+                    command=lambda v=val: self._pick(v),
+                ).grid(row=r, column=c, padx=2, pady=2)
+
+    def _pick(self, val: str):
+        self.selected = val
+        self._render(val)
+
+    def _prev(self):
+        self.month -= 1
+        if self.month < 1:
+            self.month, self.year = 12, self.year - 1
+        self._render("")
+
+    def _next(self):
+        self.month += 1
+        if self.month > 12:
+            self.month, self.year = 1, self.year + 1
+        self._render("")
+
+    def _today(self):
+        t = date.today()
+        self.year, self.month = t.year, t.month
+        self.selected = t.strftime("%Y-%m-%d")
+        self._render(self.selected)
+
+    def _ok(self):
+        self.result = self.selected or ""
+        self.destroy()
+
+    def _clear(self):
+        self.result = ""
+        self.destroy()
+
+    def _cancel(self):
+        self.result = None
+        self.destroy()
+
+
 # ---------------------------------------------------------------- 主界面
 class App:
     def __init__(self, root: ctk.CTk):
@@ -228,6 +332,8 @@ class App:
             self._log("迁移提示：" + self._migration_msg)
         root.after(100, self._poll)
         root.after(1500, self._auto_check_update)
+        if not self.start_date_var.get():
+            self.start_date_var.set("全部（不限）")
 
     # ---------------- 窗口尺寸/位置记忆 ----------------
     def _saved_geometry(self) -> str:
@@ -322,6 +428,7 @@ class App:
         self.groups_var = tk.StringVar(value="未选择")
         self.info_var = tk.StringVar(value="")
         self.snapshot_var = tk.StringVar(value="快照：读取中…")
+        self.start_date_var = tk.StringVar(value=self.cfg.get("scan_start_date", ""))
         self.data_var.trace_add("write", lambda *a: self._save_simple("data_root", self.data_var.get().strip()))
         self.output_var.trace_add("write", lambda *a: self._save_simple("output_dir", self.output_var.get().strip()))
 
@@ -386,10 +493,17 @@ class App:
         _small_btn(c2, "选择群聊…", self._on_pick_groups, 84).grid(
             row=2, column=2, padx=(8, 14), pady=6)
 
+        ctk.CTkLabel(c2, text="起始日期", font=(FONT, 12), text_color=C_SUB).grid(
+            row=3, column=0, sticky="w", padx=(14, 8), pady=6)
+        ctk.CTkLabel(c2, textvariable=self.start_date_var, font=(FONT, 12),
+                     text_color=C_FG, anchor="w").grid(row=3, column=1, sticky="w", pady=6)
+        _small_btn(c2, "选择…", self._on_pick_start_date, 64).grid(
+            row=3, column=2, padx=(8, 14), pady=6)
+
         ctk.CTkLabel(c2, text="输出格式", font=(FONT, 12), text_color=C_SUB).grid(
-            row=3, column=0, sticky="w", padx=(14, 8), pady=(4, 10))
+            row=4, column=0, sticky="w", padx=(14, 8), pady=(4, 10))
         fmt_row = ctk.CTkFrame(c2, fg_color="transparent")
-        fmt_row.grid(row=3, column=1, columnspan=2, sticky="w", pady=(4, 10))
+        fmt_row.grid(row=4, column=1, columnspan=2, sticky="w", pady=(4, 10))
         saved_fmts = self.cfg.get("formats", engine.DEFAULT_FORMATS)
         if "formats" not in self.cfg:
             self.cfg["formats"] = list(saved_fmts)
@@ -713,6 +827,21 @@ class App:
             self.cfg["output_dir"] = d
             engine.save_config(self.cfg)
 
+    def _on_pick_start_date(self):
+        dlg = DatePickerDialog(self.root, self.start_date_var.get())
+        self.root.wait_window(dlg)
+        if dlg.result is None:
+            return
+        val = dlg.result
+        self.start_date_var.set(val or "全部（不限）")
+        self.cfg["scan_start_date"] = val
+        self.cfg["scan_start_reset"] = True
+        engine.save_config(self.cfg)
+        if val:
+            self._log(f"起始日期已设为 {val}；下次运行会重置断点并从该日期扫起")
+        else:
+            self._log("已清除起始日期；下次运行会重置断点并扫描全部历史")
+
     def _on_pick_groups(self):
         if self.busy:
             return
@@ -847,10 +976,22 @@ class App:
             except Exception:
                 pass
 
+            start_date = self.cfg.get("scan_start_date", "")
+            min_ts = None
+            if start_date:
+                try:
+                    min_ts = int(time.mktime(time.strptime(start_date, "%Y-%m-%d")))
+                except ValueError:
+                    min_ts = None
+            if self.cfg.get("scan_start_reset"):
+                engine.reset_scan_progress(uin)
+                self.cfg["scan_start_reset"] = False
+                engine.save_config(self.cfg)
+
             self._post("status", "正在扫描新消息…")
             stats = engine.scan_plain_db(
                 plain, gout, acct, groups, Path(out),
-                on_log=lambda m: self._post("log", m), formats=fmts,
+                on_log=lambda m: self._post("log", m), formats=fmts, min_ts=min_ts,
             )
             self._post("done", stats)
             self._post("snapshot_refresh", None)
