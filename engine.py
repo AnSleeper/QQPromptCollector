@@ -30,7 +30,7 @@ from ntqq_exporter.frida_hook import HOOK_SCRIPT, locate_key_functions  # noqa: 
 import rules  # noqa: E402
 
 APP_NAME = "QQPromptCollector"
-APP_VERSION = "1.0.4"
+APP_VERSION = "1.0.5"
 INTERVAL = 60  # 仅供参考：定时循环已注释停用
 
 DEFAULT_FORMATS = ["md"]  # 默认只勾 md；界面里可多选
@@ -61,6 +61,42 @@ def rules_path() -> Path:
 
 def rules_doc_path() -> Path:
     return local_dir() / "RULES.md"
+
+
+def snapshot_files() -> dict[str, Path]:
+    """返回本程序生成的明文快照文件。"""
+    wd = work_dir()
+    return {
+        "nt_msg_plain.db": wd / "nt_msg_plain.db",
+        "group_info_plain.db": wd / "group_info_plain.db",
+    }
+
+
+def snapshot_stats() -> list[tuple[str, Path, int]]:
+    """返回 [(显示名, 路径, 字节数)]，不存在的文件字节数为 0。"""
+    out = []
+    for name, p in snapshot_files().items():
+        try:
+            size = p.stat().st_size if p.exists() else 0
+        except OSError:
+            size = 0
+        out.append((name, p, size))
+    return out
+
+
+def delete_snapshots() -> tuple[list[str], list[str]]:
+    """删除快照及 SQLite 附属文件；返回 (已删除路径, 失败信息)。"""
+    deleted, errors = [], []
+    for name, p in snapshot_files().items():
+        for q in (p, Path(str(p) + "-shm"), Path(str(p) + "-wal")):
+            if not q.exists():
+                continue
+            try:
+                q.unlink()
+                deleted.append(str(q))
+            except OSError as exc:
+                errors.append(f"{q.name}: {exc}")
+    return deleted, errors
 
 
 def init_rules() -> tuple[bool, str]:

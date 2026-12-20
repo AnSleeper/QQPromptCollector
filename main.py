@@ -312,6 +312,7 @@ class App:
         self.status_var = tk.StringVar(value="就绪")
         self.groups_var = tk.StringVar(value="未选择")
         self.info_var = tk.StringVar(value="")
+        self.snapshot_var = tk.StringVar(value="快照：读取中…")
         self.data_var.trace_add("write", lambda *a: self._save_simple("data_root", self.data_var.get().strip()))
         self.output_var.trace_add("write", lambda *a: self._save_simple("output_dir", self.output_var.get().strip()))
 
@@ -417,16 +418,24 @@ class App:
         self.log.pack(fill="both", expand=True)
         self.log.configure(state="disabled")
 
-        # ---- 底部：规则入口 ----
+        # ---- 底部：快照信息 + 规则入口 ----
         foot = ctk.CTkFrame(wrap, fg_color="transparent")
         foot.pack(fill="x", pady=(8, 0))
-        ctk.CTkLabel(foot, text="识别规则：rules.toml（可用自己的 AI 改）", font=(FONT, 11),
-                     text_color=C_SUB).pack(side="left")
-        _small_btn(foot, "规则说明", self._open_rules_doc, 78).pack(side="right", padx=(6, 0))
-        _small_btn(foot, "编辑规则", self._open_rules, 78).pack(side="right")
+        foot.grid_columnconfigure(0, weight=1)
+        self.snapshot_lbl = ctk.CTkLabel(
+            foot, textvariable=self.snapshot_var, font=(FONT, 10),
+            text_color=C_SUB, anchor="w", justify="left", wraplength=470,
+        )
+        self.snapshot_lbl.grid(row=0, column=0, sticky="w")
+        right = ctk.CTkFrame(foot, fg_color="transparent")
+        right.grid(row=0, column=1, sticky="e")
+        _small_btn(right, "规则说明", self._open_rules_doc, 78).pack(side="right", padx=(6, 0))
+        _small_btn(right, "编辑规则", self._open_rules, 78).pack(side="right", padx=(6, 0))
+        _small_btn(right, "删除快照", self._on_delete_snapshot, 82).pack(side="right")
 
         if self.cfg.get("output_dir"):
             self.output_var.set(self.cfg["output_dir"])
+        self._refresh_snapshot_info()
 
     # ---------------- 主题 ----------------
     def _theme_btn_text(self) -> str:
@@ -522,6 +531,57 @@ class App:
             finally:
                 self.q.put(("finished", None))
         threading.Thread(target=work, daemon=True).start()
+
+    # ---------------- 快照信息 ----------------
+    def _fmt_mb(self, size: int) -> str:
+        if size <= 0:
+            return "0 MB"
+        mb = size / (1024 * 1024)
+        if mb >= 1024:
+            return f"{mb / 1024:.2f} GB"
+        return f"{mb:.1f} MB"
+
+    def _refresh_snapshot_info(self):
+        try:
+            stats = engine.snapshot_stats()
+            main = engine.snapshot_files()["nt_msg_plain.db"]
+            total = sum(s for _, _, s in stats)
+            parts = [f"快照 {self._fmt_mb(total)}"]
+            for name, _p, size in stats:
+                if size:
+                    parts.append(f"{name} {self._fmt_mb(size)}")
+            text = " ｜ ".join(parts) + f"\n路径：{main.parent}"
+            self.snapshot_var.set(text)
+        except Exception as exc:
+            self.snapshot_var.set(f"快照：读取失败（{exc}）")
+
+    def _on_delete_snapshot(self):
+        if self.busy:
+            messagebox.showwarning("提示", "程序正在运行，结束后再删除快照。")
+            return
+        stats = engine.snapshot_stats()
+        total = sum(s for _, _, s in stats)
+        if total <= 0:
+            messagebox.showinfo("提示", "当前没有可删除的快照文件。")
+            self._refresh_snapshot_info()
+            return
+        ok = messagebox.askyesno(
+            "删除快照",
+            f"将删除本程序生成的明文快照（共 {self._fmt_mb(total)}）：\n"
+            f"{engine.snapshot_files()['nt_msg_plain.db'].parent}\n\n"
+            "删除后不影响已生成的 md / 归档；\n"
+            "下次点「开始运行」会重新解密生成（约 15~30 秒）。\n\n"
+            "确认删除吗？",
+        )
+        if not ok:
+            return
+        deleted, errors = engine.delete_snapshots()
+        self._refresh_snapshot_info()
+        if errors:
+            messagebox.showwarning("删除完成（有失败项）", "\n".join(errors[:6]))
+        else:
+            messagebox.showinfo("已删除", f"已删除 {len(deleted)} 个快照文件。")
+        self._log(f"删除快照：成功 {len(deleted)} 项，失败 {len(errors)} 项")
 
     def _open_rules(self):
         try:
@@ -784,6 +844,7 @@ class App:
                 on_log=lambda m: self._post("log", m), formats=fmts,
             )
             self._post("done", stats)
+            self._post("snapshot_refresh", None)
         except engine.EngineError as exc:
             self._post("error", str(exc))
         except Exception:
@@ -806,6 +867,8 @@ class App:
                     self._on_error(payload)
                 elif kind == "groups_updated":
                     self._update_groups_label()
+                elif kind == "snapshot_refresh":
+                    self._refresh_snapshot_info()
                 elif kind == "update_available":
                     self._show_update_dialog(payload)
                 elif kind == "update_checked":
