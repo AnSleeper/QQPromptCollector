@@ -3,6 +3,7 @@ dist/
 dist_v*/
 build/
 build_v*/
+_data/
 __pycache__/
 *.pyc
 *.spec
