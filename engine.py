@@ -12,6 +12,7 @@ import mmap
 import os
 import queue
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -30,7 +31,7 @@ from ntqq_exporter.frida_hook import HOOK_SCRIPT, locate_key_functions  # noqa: 
 import rules  # noqa: E402
 
 APP_NAME = "QQPromptCollector"
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.0.6"
 INTERVAL = 60  # 仅供参考：定时循环已注释停用
 
 DEFAULT_FORMATS = ["md"]  # 默认只勾 md；界面里可多选
@@ -41,10 +42,56 @@ class EngineError(Exception):
     """可直接展示给用户的错误。"""
 
 
-# ---------------------------------------------------------------- 路径
-def local_dir() -> Path:
+def app_root() -> Path:
+    """程序所在目录（源码运行时=脚本目录，打包后=exe 所在目录）。"""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def legacy_dir() -> Path:
+    """旧版把数据放在 %LOCALAPPDATA%\\QQPromptCollector，这里只为迁移用。"""
     base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
     return Path(base) / APP_NAME
+
+
+def local_dir() -> Path:
+    """数据目录：跟着程序包走，C 盘零占用。"""
+    return app_root() / "_data"
+
+
+def migrate_legacy_data() -> tuple[bool, str]:
+    """首次启动时把旧 AppData 里的配置/规则/归档/断点复制到 _data。
+
+    按主人要求：旧目录暂时保留作为备份，等主人确认程序稳定后再手动删除。
+    快照不搬（3GB），下次运行会重新生成到新目录。
+    返回 (是否做了迁移, 说明)。
+    """
+    src = legacy_dir()
+    dst = local_dir()
+    try:
+        dst.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False, ""
+    if not src.exists() or src.resolve() == dst.resolve():
+        return False, ""
+
+    copied = []
+    for rel in ("config.json", "rules.toml", "RULES.md",
+                "work/prompt_records.jsonl", "work/state.json"):
+        s, d = src / rel, dst / rel
+        if not s.is_file():
+            continue
+        try:
+            d.parent.mkdir(parents=True, exist_ok=True)
+            if not d.exists() or d.stat().st_size == 0:
+                shutil.copy2(s, d)
+                copied.append(rel)
+        except OSError:
+            pass
+    msg = (f"已从旧目录复制 {len(copied)} 个配置文件到 {dst}；"
+           f"旧目录保留作备份：{src}")
+    return True, msg
 
 
 def work_dir() -> Path:
