@@ -1,0 +1,10 @@
+# 打包产物 / 构建缓存不进仓库
+dist/
+build/
+__pycache__/
+*.pyc
+*.spec
+*.zip
+
+# 本地备忘（不属于公开项目）
+TODO.md

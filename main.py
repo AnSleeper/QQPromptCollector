@@ -1,0 +1,722 @@
+# -*- coding: utf-8 -*-
+"""QQ 群聊提示词收集器 —— 图形界面（CustomTkinter，默认暗色护眼）。
+
+用法：
+  双击 exe / python main.py      打开小窗
+  python main.py --selftest      命令行自检：只打印检测到的 QQ 安装/数据目录/账号
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import queue
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from pathlib import Path
+
+import tkinter as tk
+from tkinter import filedialog, messagebox
+
+import customtkinter as ctk
+
+import engine
+
+# ---------------------------------------------------------------- 配色（light, dark）
+C_BG = ("#f1f3f6", "#131519")
+C_CARD = ("#ffffff", "#1b1e24")
+C_BORDER = ("#e2e6ec", "#282d36")
+C_FIELD = ("#f4f6f9", "#232730")
+C_FIELD_BR = ("#d5dbe4", "#343b47")
+C_FG = ("#1f2329", "#e6e8ec")
+C_SUB = ("#6b7280", "#8e97a5")
+C_ACCENT = ("#3f7ee0", "#5b9cf5")
+C_ACCENT_H = ("#356fc9", "#73acf8")
+C_BTN = ("#e7eaf0", "#262b33")
+C_BTN_H = ("#dce1e9", "#303643")
+C_LOG = ("#f7f8fa", "#16181c")
+FONT = "Microsoft YaHei UI"
+
+
+def resource_path(name: str) -> str:
+    """打包后取内置资源（_MEIPASS），源码运行时取脚本同目录。"""
+    base = getattr(sys, "_MEIPASS", None) or str(Path(__file__).resolve().parent)
+    return str(Path(base) / name)
+
+
+def apply_titlebar(root: tk.Misc, dark: bool):
+    """Win10/11：让系统标题栏跟着变暗/变亮（失败就算了）。"""
+    try:
+        root.update_idletasks()
+        frame = root.wm_frame()
+        hwnd = int(frame, 16) if frame else 0
+        if not hwnd:
+            return
+        val = ctypes.c_int(1 if dark else 0)
+        dwm = ctypes.windll.dwmapi
+        for attr in (20, 19):  # Win11=20，旧版=19
+            if dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)) == 0:
+                break
+    except Exception:
+        pass
+
+
+def _small_btn(parent, text: str, cmd, width: int = 70):
+    return ctk.CTkButton(
+        parent, text=text, command=cmd, width=width, height=32, corner_radius=8,
+        fg_color=C_BTN, hover_color=C_BTN_H, text_color=C_FG,
+        border_width=0, font=(FONT, 12),
+    )
+
+
+# ---------------------------------------------------------------- 选群聊（勾选列表）
+class GroupDialog(ctk.CTkToplevel):
+    """群聊多选：检查框列表 + 搜索过滤。"""
+
+    def __init__(self, parent, groups: list[dict], selected_ids: set[int]):
+        super().__init__(parent)
+        self.title("选择要监听的群聊")
+        self.geometry("520x640")
+        self.minsize(440, 520)
+        self.configure(fg_color=C_BG)
+        self.result = None
+        self.groups = sorted(groups, key=lambda g: (g["name"], g["id"]))
+        self.rows = []
+
+        top = ctk.CTkFrame(self, fg_color="transparent")
+        top.pack(fill="x", padx=16, pady=(14, 8))
+        self.search_var = tk.StringVar()
+        self.search_entry = ctk.CTkEntry(
+            top, textvariable=self.search_var, placeholder_text="搜索群名 / 群号…",
+            height=34, corner_radius=8, fg_color=C_FIELD, border_color=C_FIELD_BR,
+            border_width=1, text_color=C_FG, font=(FONT, 12),
+        )
+        self.search_entry.pack(side="left", fill="x", expand=True)
+        self.count_lbl = ctk.CTkLabel(top, text="", font=(FONT, 12), text_color=C_SUB)
+        self.count_lbl.pack(side="left", padx=(10, 0))
+        self.search_var.trace_add("write", lambda *a: self._apply_filter())
+
+        self.scroll = ctk.CTkScrollableFrame(
+            self, fg_color=C_CARD, border_width=1, border_color=C_BORDER,
+            corner_radius=12, scrollbar_button_color=C_BTN,
+            scrollbar_button_hover_color=C_BTN_H,
+        )
+        self.scroll.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+        self.scroll.grid_columnconfigure(0, weight=1)
+
+        for g in self.groups:
+            var = tk.BooleanVar(value=(g["id"] in selected_ids))
+            cb = ctk.CTkCheckBox(
+                self.scroll, text=f'{g["name"]}  ({g["id"]})', variable=var,
+                command=self._update_count, checkbox_width=18, checkbox_height=18,
+                corner_radius=5, border_width=2, border_color=C_SUB,
+                fg_color=C_ACCENT, hover_color=C_ACCENT_H, checkmark_color="#ffffff",
+                text_color=C_FG, font=(FONT, 12),
+            )
+            hay = f'{g["name"]} {g["id"]}'.lower()
+            self.rows.append((g, cb, var, hay))
+
+        bot = ctk.CTkFrame(self, fg_color="transparent")
+        bot.pack(fill="x", padx=16, pady=(0, 14))
+        _small_btn(bot, "全选", self._all, 64).pack(side="left")
+        _small_btn(bot, "清空", self._none, 64).pack(side="left", padx=6)
+        ctk.CTkButton(
+            bot, text="确定", command=self._ok, width=80, height=32, corner_radius=8,
+            fg_color=C_ACCENT, hover_color=C_ACCENT_H, text_color="#ffffff", font=(FONT, 12, "bold"),
+        ).pack(side="right")
+        _small_btn(bot, "取消", self._cancel, 64).pack(side="right", padx=6)
+
+        self._apply_filter()
+        self.transient(parent)
+        self.grab_set()
+        try:
+            parent.update_idletasks()
+            self.geometry("+%d+%d" % (parent.winfo_rootx() + 90, parent.winfo_rooty() + 40))
+        except Exception:
+            pass
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+
+    def _apply_filter(self):
+        q = self.search_var.get().strip().lower()
+        r = 0
+        for g, cb, var, hay in self.rows:
+            if not q or q in hay:
+                cb.grid(row=r, column=0, sticky="w", padx=10, pady=4)
+                r += 1
+            else:
+                cb.grid_remove()
+        self._update_count()
+
+    def _update_count(self):
+        n = sum(1 for _, _, v, _ in self.rows if v.get())
+        self.count_lbl.configure(text=f"已选 {n} 个")
+
+    def _all(self):
+        for _, _, v, _ in self.rows:
+            v.set(True)
+        self._update_count()
+
+    def _none(self):
+        for _, _, v, _ in self.rows:
+            v.set(False)
+        self._update_count()
+
+    def _ok(self):
+        self.result = [{"id": g["id"], "name": g["name"]}
+                       for g, _, v, _ in self.rows if v.get()]
+        self.destroy()
+
+    def _cancel(self):
+        self.result = None
+        self.destroy()
+
+
+# ---------------------------------------------------------------- 主界面
+class App:
+    def __init__(self, root: ctk.CTk):
+        self.root = root
+        self.cfg = engine.load_config()
+        self.q: queue.Queue = queue.Queue()
+        self.busy = False
+        self.detected: dict = {}
+        self.accounts: list[dict] = []
+        self.current_uin = ""
+        self.secret_cache: dict = {}
+
+        tname = self.cfg.get("theme", "dark")
+        self.theme_name = tname if tname in ("dark", "light") else "dark"
+        ctk.set_appearance_mode(self.theme_name)
+
+        root.title(f"QQ 群聊提示词收集器  v{engine.APP_VERSION}")
+        root.geometry("720x650")
+        root.minsize(660, 580)
+        root.configure(fg_color=C_BG)
+        try:
+            root.iconbitmap(default=resource_path("icon.ico"))
+        except Exception:
+            pass
+        root.after(80, lambda: apply_titlebar(root, self.theme_name == "dark"))
+
+        self._build()
+        try:
+            ok, msg = engine.init_rules()
+            if not ok:
+                self._log("⚠ " + msg)
+        except Exception:
+            pass
+        self._detect(initial=True)
+        root.after(100, self._poll)
+
+    # ---------------- 构建界面 ----------------
+    def _card(self, parent) -> ctk.CTkFrame:
+        return ctk.CTkFrame(parent, fg_color=C_CARD, border_width=1,
+                            border_color=C_BORDER, corner_radius=14)
+
+    def _build(self):
+        root = self.root
+        wrap = ctk.CTkFrame(root, fg_color="transparent")
+        wrap.pack(fill="both", expand=True, padx=18, pady=(16, 14))
+
+        # ---- 顶栏 ----
+        head = ctk.CTkFrame(wrap, fg_color="transparent")
+        head.pack(fill="x", pady=(0, 12))
+        title_box = ctk.CTkFrame(head, fg_color="transparent")
+        title_box.pack(side="left", fill="x", expand=True)
+        ctk.CTkLabel(title_box, text="QQ 群聊提示词收集器", font=(FONT, 20, "bold"),
+                     text_color=C_FG, anchor="w").pack(anchor="w")
+        ctk.CTkLabel(title_box, text="自动收集群聊里的跑图提示词 · 只读本机 QQ 数据库",
+                     font=(FONT, 12), text_color=C_SUB, anchor="w").pack(anchor="w")
+        self.theme_btn = ctk.CTkButton(
+            head, text=self._theme_btn_text(), command=self._toggle_theme,
+            width=92, height=30, corner_radius=15, fg_color="transparent",
+            border_width=1, border_color=C_BORDER, hover_color=C_BTN,
+            text_color=C_SUB, font=(FONT, 12),
+        )
+        self.theme_btn.pack(side="right", pady=6)
+
+        # ---- 变量 ----
+        self.data_var = tk.StringVar()
+        self.account_disp = tk.StringVar()
+        self.output_var = tk.StringVar()
+        self.status_var = tk.StringVar(value="就绪")
+        self.groups_var = tk.StringVar(value="未选择")
+        self.info_var = tk.StringVar(value="")
+
+        # ---- 卡片 1：QQ 数据 ----
+        c1 = self._card(wrap)
+        c1.pack(fill="x", pady=(0, 10))
+        c1.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(c1, text="QQ 数据", font=(FONT, 13, "bold"),
+                     text_color=C_FG).grid(row=0, column=0, columnspan=3, sticky="w",
+                                           padx=14, pady=(10, 2))
+
+        ctk.CTkLabel(c1, text="数据目录", font=(FONT, 12), text_color=C_SUB).grid(
+            row=1, column=0, sticky="w", padx=(14, 8), pady=6)
+        self.entry_data = ctk.CTkEntry(
+            c1, textvariable=self.data_var, height=34, corner_radius=8,
+            fg_color=C_FIELD, border_color=C_FIELD_BR, border_width=1,
+            text_color=C_FG, font=(FONT, 12),
+        )
+        self.entry_data.grid(row=1, column=1, sticky="ew", pady=6)
+        _small_btn(c1, "选择", self._pick_data, 64).grid(row=1, column=2, padx=(8, 14), pady=6)
+
+        ctk.CTkLabel(c1, text="QQ 号", font=(FONT, 12), text_color=C_SUB).grid(
+            row=2, column=0, sticky="w", padx=(14, 8), pady=6)
+        self.acct_combo = ctk.CTkComboBox(
+            c1, variable=self.account_disp, values=[""], state="readonly",
+            command=self._on_account, height=34, corner_radius=8,
+            fg_color=C_FIELD, border_color=C_FIELD_BR, border_width=1,
+            button_color=C_BTN, button_hover_color=C_BTN_H,
+            text_color=C_FG, dropdown_fg_color=C_FIELD, dropdown_hover_color=C_BTN,
+            dropdown_text_color=C_FG, font=(FONT, 12),
+        )
+        self.acct_combo.grid(row=2, column=1, sticky="ew", pady=6)
+        _small_btn(c1, "重新检测", self._redetect, 76).grid(
+            row=2, column=2, padx=(8, 14), pady=6)
+
+        self.info_lbl = ctk.CTkLabel(c1, textvariable=self.info_var, font=(FONT, 11),
+                                     text_color=C_SUB, anchor="w", justify="left")
+        self.info_lbl.grid(row=3, column=0, columnspan=3, sticky="w", padx=14, pady=(0, 10))
+
+        # ---- 卡片 2：输出与群聊 ----
+        c2 = self._card(wrap)
+        c2.pack(fill="x", pady=(0, 10))
+        c2.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(c2, text="输出与群聊", font=(FONT, 13, "bold"),
+                     text_color=C_FG).grid(row=0, column=0, columnspan=3, sticky="w",
+                                           padx=14, pady=(10, 2))
+
+        ctk.CTkLabel(c2, text="输出目录", font=(FONT, 12), text_color=C_SUB).grid(
+            row=1, column=0, sticky="w", padx=(14, 8), pady=6)
+        self.entry_out = ctk.CTkEntry(
+            c2, textvariable=self.output_var, height=34, corner_radius=8,
+            fg_color=C_FIELD, border_color=C_FIELD_BR, border_width=1,
+            text_color=C_FG, font=(FONT, 12),
+        )
+        self.entry_out.grid(row=1, column=1, sticky="ew", pady=6)
+        _small_btn(c2, "选择", self._pick_out, 64).grid(row=1, column=2, padx=(8, 14), pady=6)
+
+        ctk.CTkLabel(c2, text="监听群聊", font=(FONT, 12), text_color=C_SUB).grid(
+            row=2, column=0, sticky="w", padx=(14, 8), pady=6)
+        ctk.CTkLabel(c2, textvariable=self.groups_var, font=(FONT, 12),
+                     text_color=C_FG, anchor="w").grid(row=2, column=1, sticky="w", pady=6)
+        _small_btn(c2, "选择群聊…", self._on_pick_groups, 84).grid(
+            row=2, column=2, padx=(8, 14), pady=6)
+
+        ctk.CTkLabel(c2, text="输出格式", font=(FONT, 12), text_color=C_SUB).grid(
+            row=3, column=0, sticky="w", padx=(14, 8), pady=(4, 10))
+        fmt_row = ctk.CTkFrame(c2, fg_color="transparent")
+        fmt_row.grid(row=3, column=1, columnspan=2, sticky="w", pady=(4, 10))
+        saved_fmts = self.cfg.get("formats") or engine.DEFAULT_FORMATS
+        self.fmt_vars: dict[str, tk.BooleanVar] = {}
+        for name in engine.SUPPORTED_FORMATS:
+            v = tk.BooleanVar(value=(name in saved_fmts))
+            self.fmt_vars[name] = v
+            ctk.CTkCheckBox(
+                fmt_row, text=name, variable=v, checkbox_width=17, checkbox_height=17,
+                corner_radius=4, border_width=2, border_color=C_SUB,
+                fg_color=C_ACCENT, hover_color=C_ACCENT_H, checkmark_color="#ffffff",
+                text_color=C_FG, font=(FONT, 12),
+            ).pack(side="left", padx=(0, 10))
+
+        # ---- 操作行 ----
+        act = ctk.CTkFrame(wrap, fg_color="transparent")
+        act.pack(fill="x", pady=(2, 10))
+        self.start_btn = ctk.CTkButton(
+            act, text="开始运行", command=self._on_start, width=170, height=42,
+            corner_radius=12, fg_color=C_ACCENT, hover_color=C_ACCENT_H,
+            text_color="#ffffff", font=(FONT, 15, "bold"),
+        )
+        self.start_btn.pack(side="left")
+        ctk.CTkLabel(act, textvariable=self.status_var, font=(FONT, 12),
+                     text_color=C_SUB).pack(side="left", padx=14)
+
+        # ---- 日志 ----
+        self.log = ctk.CTkTextbox(
+            wrap, height=190, corner_radius=12, fg_color=C_LOG, text_color=C_FG,
+            border_width=1, border_color=C_BORDER, font=(FONT, 11),
+            scrollbar_button_color=C_BTN, scrollbar_button_hover_color=C_BTN_H,
+        )
+        self.log.pack(fill="both", expand=True)
+        self.log.configure(state="disabled")
+
+        # ---- 底部：规则入口 ----
+        foot = ctk.CTkFrame(wrap, fg_color="transparent")
+        foot.pack(fill="x", pady=(8, 0))
+        ctk.CTkLabel(foot, text="识别规则：rules.toml（可用自己的 AI 改）", font=(FONT, 11),
+                     text_color=C_SUB).pack(side="left")
+        _small_btn(foot, "规则说明", self._open_rules_doc, 78).pack(side="right", padx=(6, 0))
+        _small_btn(foot, "编辑规则", self._open_rules, 78).pack(side="right")
+
+        if self.cfg.get("output_dir"):
+            self.output_var.set(self.cfg["output_dir"])
+
+    # ---------------- 主题 ----------------
+    def _theme_btn_text(self) -> str:
+        return "浅色模式" if self.theme_name == "dark" else "暗色模式"
+
+    def _toggle_theme(self):
+        self.theme_name = "light" if self.theme_name == "dark" else "dark"
+        ctk.set_appearance_mode(self.theme_name)
+        self.theme_btn.configure(text=self._theme_btn_text())
+        apply_titlebar(self.root, self.theme_name == "dark")
+        self.cfg["theme"] = self.theme_name
+        engine.save_config(self.cfg)
+
+    # ---------------- 日志（主线程） ----------------
+    def _log(self, s: str):
+        try:
+            self.log.configure(state="normal")
+            self.log.insert("end", s.rstrip() + "\n")
+            self.log.see("end")
+            self.log.configure(state="disabled")
+        except Exception:
+            pass
+
+    def _set_busy(self, busy: bool):
+        self.busy = busy
+        try:
+            self.start_btn.configure(state="disabled" if busy else "normal")
+        except Exception:
+            pass
+
+    # ---------------- 规则文件 ----------------
+    def _open_rules(self):
+        try:
+            engine.init_rules()
+            subprocess.Popen(["notepad.exe", str(engine.rules_path())])
+        except Exception as exc:
+            messagebox.showwarning("提示", f"打开规则文件失败：{exc}")
+
+    def _open_rules_doc(self):
+        try:
+            engine.init_rules()
+            subprocess.Popen(["notepad.exe", str(engine.rules_doc_path())])
+        except Exception as exc:
+            messagebox.showwarning("提示", f"打开规则说明失败：{exc}")
+
+    # ---------------- 检测 ----------------
+    def _redetect(self):
+        self._detect(initial=False)
+
+    def _detect(self, initial: bool = False):
+        try:
+            self.detected = engine.detect_all()
+        except Exception:
+            self.detected = {"install_dir": None, "wrapper": None, "version": None, "data_roots": []}
+        d = self.detected
+        cur = self.data_var.get().strip() or self.cfg.get("data_root", "")
+        if not engine.is_data_root(cur):
+            roots = d.get("data_roots") or []
+            cur = roots[0] if roots else ""
+        self.data_var.set(cur)
+
+        if d.get("install_dir"):
+            v = f"（版本 {d['version']}）" if d.get("version") else ""
+            self.info_var.set(f"已检测到 QQ：{d['install_dir']}{v}")
+        else:
+            self.info_var.set("未检测到正在运行的 QQ —— 请先打开 QQ，或手动选择数据目录")
+
+        self._refresh_accounts(prefer=self.cfg.get("account", ""))
+        self.cfg["data_root"] = cur
+        engine.save_config(self.cfg)
+        self._log(("已就绪：" if initial else "检测完成：") + self.info_var.get())
+
+    def _refresh_accounts(self, prefer: str | None = None):
+        root = self.data_var.get().strip()
+        self.accounts = engine.list_accounts(root) if root else []
+        vals = [
+            f'{a["uin"]}   （最近消息 {time.strftime("%m-%d %H:%M", time.localtime(a["db_mtime"]))}）'
+            for a in self.accounts
+        ]
+        if not self.accounts:
+            self.acct_combo.configure(values=[""])
+            self.acct_combo.set("")
+            self.current_uin = ""
+            self._update_groups_label()
+            return
+        self.acct_combo.configure(values=vals)
+        want = prefer or self.current_uin
+        idx = 0
+        for i, a in enumerate(self.accounts):
+            if a["uin"] == want:
+                idx = i
+                break
+        self.acct_combo.set(vals[idx])
+        self.current_uin = self.accounts[idx]["uin"]
+        self._update_groups_label()
+
+    def _on_account(self, value: str):
+        self.current_uin = (value or "").strip().split()[0] if value else ""
+        self._update_groups_label()
+
+    def _update_groups_label(self):
+        gs = self.cfg.get("groups_by_account", {}).get(self.current_uin, [])
+        if gs:
+            names = "、".join(g.get("name", str(g.get("id"))) for g in gs[:3])
+            if len(gs) > 3:
+                names += "…"
+            self.groups_var.set(f"已选 {len(gs)} 个群：{names}")
+        else:
+            self.groups_var.set("未选择（首次运行会弹出勾选）")
+
+    # ---------------- 按钮 ----------------
+    def _pick_data(self):
+        d = filedialog.askdirectory(title="选择 QQ 数据目录（Tencent Files）")
+        if not d:
+            return
+        if not engine.is_data_root(d):
+            messagebox.showwarning(
+                "提示", "这个目录里没有找到 <QQ号>\\nt_qq\\nt_db\\nt_msg.db。\n请选到 Tencent Files 这一层。"
+            )
+            return
+        self.data_var.set(d)
+        self.cfg["data_root"] = d
+        self._refresh_accounts()
+        engine.save_config(self.cfg)
+
+    def _pick_out(self):
+        d = filedialog.askdirectory(title="选择输出目录")
+        if d:
+            self.output_var.set(d)
+            self.cfg["output_dir"] = d
+            engine.save_config(self.cfg)
+
+    def _on_pick_groups(self):
+        if self.busy:
+            return
+        data = self.data_var.get().strip()
+        uin = self.current_uin
+        if not data or not engine.is_data_root(data):
+            messagebox.showwarning("提示", "请先选择正确的 QQ 数据目录。")
+            return
+        if not uin:
+            messagebox.showwarning("提示", "没有可用的 QQ 号。")
+            return
+        self._set_busy(True)
+        self.status_var.set("正在读取群列表…")
+        threading.Thread(target=self._worker_pick_groups, args=(data, uin), daemon=True).start()
+
+    def _on_start(self):
+        if self.busy:
+            return
+        data = self.data_var.get().strip()
+        uin = self.current_uin
+        if not data or not engine.is_data_root(data):
+            messagebox.showwarning("提示", "请先选择正确的 QQ 数据目录。")
+            return
+        if not uin:
+            messagebox.showwarning("提示", "没有选中 QQ 号。")
+            return
+        out = self.output_var.get().strip()
+        if not out:
+            out = filedialog.askdirectory(title="选择输出目录")
+            if not out:
+                return
+            self.output_var.set(out)
+        fmts = [k for k, v in self.fmt_vars.items() if v.get()]
+        if not fmts:
+            messagebox.showwarning("提示", "至少勾选一种输出格式（比如 md）。")
+            return
+        self.cfg["data_root"] = data
+        self.cfg["account"] = uin
+        self.cfg["output_dir"] = out
+        self.cfg["formats"] = fmts
+        engine.save_config(self.cfg)
+        self._set_busy(True)
+        self.status_var.set("准备运行…")
+        threading.Thread(target=self._worker_run, args=(data, uin, out, fmts), daemon=True).start()
+
+    # ---------------- worker ----------------
+    def _post(self, kind: str, payload=None):
+        self.q.put((kind, payload))
+
+    def _ensure_key(self, data_root: str, uin: str, db_path: str, wrapper: str) -> bytes:
+        ck = (data_root, uin)
+        sec = self.secret_cache.get(ck)
+        if sec and engine.validate_key(db_path, sec):
+            return sec
+        self.secret_cache.pop(ck, None)
+        self._post("log", "正在获取数据库口令（请保持 QQ 已登录）…")
+        key = engine.grab_key(
+            wrapper, db_path, timeout=90, on_log=lambda m: self._post("log", m)
+        )
+        self.secret_cache[ck] = key
+        return key
+
+    def _ask_groups(self, groups: list[dict], selected_ids: set[int]):
+        holder = {"evt": threading.Event(), "result": None}
+        self.q.put(("ask_groups", (groups, set(selected_ids), holder)))
+        holder["evt"].wait()
+        return holder["result"]
+
+    def _worker_pick_groups(self, data: str, uin: str):
+        try:
+            det = engine.detect_all()
+            if not det.get("wrapper"):
+                raise engine.EngineError("未找到可用的 QQ（需要 QQ 正在运行且已登录）。")
+            acct = next((a for a in engine.list_accounts(data) if a["uin"] == uin), None)
+            if not acct:
+                raise engine.EngineError("找不到该账号的数据库。")
+            key = self._ensure_key(data, uin, acct["db"], det["wrapper"])
+            self._post("status", "正在读取群列表…")
+            groups = engine.load_group_list(acct, key, engine.work_dir())
+            cur_ids = {g["id"] for g in self.cfg.get("groups_by_account", {}).get(uin, [])}
+            ans = self._ask_groups(groups, cur_ids)
+            if ans is not None:
+                self.cfg.setdefault("groups_by_account", {})[uin] = ans
+                engine.save_config(self.cfg)
+                self._post("groups_updated")
+                self._post("log", f"已保存 {len(ans)} 个群。")
+        except engine.EngineError as exc:
+            self._post("error", str(exc))
+        except Exception:
+            self._post("error", traceback.format_exc())
+        finally:
+            self._post("finished")
+
+    def _worker_run(self, data: str, uin: str, out: str, fmts: list[str]):
+        try:
+            ok, msg = engine.init_rules()
+            self._post("log", ("规则：" + msg) if ok else ("⚠ " + msg))
+            det = engine.detect_all()
+            if not det.get("wrapper"):
+                raise engine.EngineError(
+                    "未找到可用的 QQ（需要 QQ 正在运行且已登录）。请确认后重试。"
+                )
+            acct = next((a for a in engine.list_accounts(data) if a["uin"] == uin), None)
+            if not acct:
+                raise engine.EngineError("找不到该账号的数据库。")
+
+            key = self._ensure_key(data, uin, acct["db"], det["wrapper"])
+
+            groups = self.cfg.get("groups_by_account", {}).get(uin) or []
+            if not groups:
+                self._post("status", "请选择要监听的群聊")
+                allg = engine.load_group_list(acct, key, engine.work_dir())
+                ans = self._ask_groups(allg, set())
+                if ans is None:
+                    self._post("status", "已取消")
+                    return
+                if not ans:
+                    raise engine.EngineError("没有选择任何群聊。")
+                groups = ans
+                self.cfg.setdefault("groups_by_account", {})[uin] = groups
+                engine.save_config(self.cfg)
+                self._post("groups_updated")
+
+            wd = engine.work_dir()
+            wd.mkdir(parents=True, exist_ok=True)
+            plain = wd / "nt_msg_plain.db"
+            gout = wd / "group_info_plain.db"
+
+            self._post("status", "正在解密消息数据库（约 15~30 秒）…")
+            engine.decrypt_to(acct["db"], str(plain), key)
+            try:
+                engine.load_group_list(acct, key, wd)  # 刷新群信息/昵称表
+            except Exception:
+                pass
+
+            self._post("status", "正在扫描新消息…")
+            stats = engine.scan_plain_db(
+                plain, gout, acct, groups, Path(out),
+                on_log=lambda m: self._post("log", m), formats=fmts,
+            )
+            self._post("done", stats)
+        except engine.EngineError as exc:
+            self._post("error", str(exc))
+        except Exception:
+            self._post("error", traceback.format_exc())
+        finally:
+            self._post("finished")
+
+    # ---------------- 队列 ----------------
+    def _poll(self):
+        try:
+            while True:
+                kind, payload = self.q.get_nowait()
+                if kind == "log":
+                    self._log(str(payload))
+                elif kind == "status":
+                    self.status_var.set(str(payload))
+                elif kind == "done":
+                    self._on_done(payload)
+                elif kind == "error":
+                    self._on_error(payload)
+                elif kind == "groups_updated":
+                    self._update_groups_label()
+                elif kind == "ask_groups":
+                    groups, sel, holder = payload
+                    try:
+                        dlg = GroupDialog(self.root, groups, sel)
+                        self.root.wait_window(dlg)
+                        holder["result"] = dlg.result
+                    except Exception:
+                        holder["result"] = None
+                    holder["evt"].set()
+                elif kind == "finished":
+                    self._set_busy(False)
+        except queue.Empty:
+            pass
+        try:
+            self.root.after(100, self._poll)
+        except Exception:
+            pass
+
+    def _on_done(self, stats: dict):
+        lines = [
+            "完成！",
+            f"扫描消息：{stats.get('scanned', 0)} 行",
+            f"新增提示词：{stats.get('new', 0)} 条",
+        ]
+        if stats.get("days"):
+            lines.append("涉及日期：" + "、".join(stats["days"]))
+        msg = "\n".join(lines)
+        self._log(msg.replace("\n", " ｜ "))
+        self.status_var.set(f"完成：新增 {stats.get('new', 0)} 条")
+        messagebox.showinfo("运行完成", msg)
+
+    def _on_error(self, text: str):
+        self._log("错误：" + str(text))
+        self.status_var.set("出错")
+        messagebox.showerror("出错了", str(text))
+
+
+def main():
+    if "--selftest" in sys.argv:
+        detect = engine.detect_all()
+        info = {"detect": detect, "data_roots": []}
+        for r in detect.get("data_roots", []):
+            accts = [{k: a[k] for k in ("uin", "db_mtime", "db_size")}
+                     for a in engine.list_accounts(r)]
+            info["data_roots"].append({"root": r, "accounts": accts})
+        try:
+            import frida
+            import cryptography
+            info["frida"] = frida.__version__
+            info["cryptography"] = cryptography.__version__
+        except Exception as exc:
+            info["dep_error"] = repr(exc)
+        text = json.dumps(info, ensure_ascii=False, indent=2)
+        print(text)
+        try:
+            import tempfile
+            p = Path(tempfile.gettempdir()) / "qqcollector_selftest.txt"
+            p.write_text(text, encoding="utf-8")
+            print("written:", p)
+        except Exception:
+            pass
+        return
+
+    cfg = engine.load_config()
+    tname = cfg.get("theme", "dark")
+    ctk.set_appearance_mode(tname if tname in ("dark", "light") else "dark")
+    root = ctk.CTk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
