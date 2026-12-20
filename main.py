@@ -180,6 +180,13 @@ class GroupDialog(ctk.CTkToplevel):
 class App:
     def __init__(self, root: ctk.CTk):
         self.root = root
+        self._migration_msg = ""
+        try:
+            migrated, msg = engine.migrate_legacy_data()
+            if migrated:
+                self._migration_msg = msg
+        except Exception:
+            pass
         self.cfg = engine.load_config()
         self.q: queue.Queue = queue.Queue()
         self.busy = False
@@ -217,6 +224,8 @@ class App:
         except Exception:
             pass
         self._detect(initial=True)
+        if self._migration_msg:
+            self._log("迁移提示：" + self._migration_msg)
         root.after(100, self._poll)
         root.after(1500, self._auto_check_update)
 
