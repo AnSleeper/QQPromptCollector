@@ -112,31 +112,66 @@ def cleanup_old_updates(keep: Path | None = None):
         pass
 
 
+def _download_with_powershell(url: str, path: Path, on_progress=None) -> None:
+    """urllib 被系统代理挡住时，改用 Windows 自带的 Invoke-WebRequest。"""
+    import subprocess
+
+    ps = (
+        "$ProgressPreference='SilentlyContinue'; "
+        "Invoke-WebRequest -Uri '" + url.replace("'", "''") + "' "
+        "-OutFile '" + str(path).replace("'", "''") + "' "
+        "-UseBasicParsing -TimeoutSec 300"
+    )
+    if on_progress:
+        try:
+            on_progress(-1)
+        except Exception:
+            pass
+    p = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+        capture_output=True, text=True, timeout=360,
+    )
+    if p.returncode != 0 or not path.exists():
+        raise RuntimeError(f"PowerShell 下载失败：{(p.stderr or p.stdout or '')[:200]}")
+
+
 def download_update(url: str, tmpdir: Path, on_progress=None) -> Path:
-    """下载 release zip 到临时目录，返回 zip 路径。"""
+    """下载 release zip 到临时目录，返回 zip 路径。
+
+    优先 urllib；遇到系统代理 502 / 连接被拒时，回退 PowerShell。
+    """
     if not url:
         raise RuntimeError("下载地址为空")
     zip_path = tmpdir / "update.zip"
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/octet-stream"})
-    with urllib.request.urlopen(req, timeout=120) as r, open(zip_path, "wb") as fh:
-        total = 0
-        length = r.headers.get("Content-Length")
-        try:
-            total = int(length) if length else 0
-        except ValueError:
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r, open(zip_path, "wb") as fh:
             total = 0
-        while True:
-            chunk = r.read(1 << 16)
-            if not chunk:
-                break
-            fh.write(chunk)
-            total += len(chunk)
-            if on_progress and total % (1 << 20) < (1 << 16):
-                try:
-                    on_progress(total)
-                except Exception:
-                    pass
-    return zip_path
+            length = r.headers.get("Content-Length")
+            try:
+                total = int(length) if length else 0
+            except ValueError:
+                total = 0
+            while True:
+                chunk = r.read(1 << 16)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                total += len(chunk)
+                if on_progress and total % (1 << 20) < (1 << 16):
+                    try:
+                        on_progress(total)
+                    except Exception:
+                        pass
+        return zip_path
+    except Exception:
+        if zip_path.exists():
+            try:
+                zip_path.unlink()
+            except OSError:
+                pass
+        _download_with_powershell(url, zip_path, on_progress)
+        return zip_path
 
 
 def _find_payload_root(extracted: Path) -> Path:
@@ -163,7 +198,7 @@ def write_update_bat(tmpdir: Path, payload_dir: Path, dst_dir: Path, pid: int) -
         f'set DST="{dst}"',
         f'set TMP="{tmp}"',
         ":wait",
-        'tasklist /FI "PID eq %PID%" 2>nul | findstr /I "%PID%" >nul',
+        'tasklist /FI "PID eq %PID%" /NH 2>nul | findstr /I "%PID%" >nul',
         "if errorlevel 1 goto replace",
         "ping -n 2 127.0.0.1 >nul",
         "goto wait",

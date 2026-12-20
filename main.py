@@ -250,6 +250,8 @@ class App:
         self.status_var = tk.StringVar(value="就绪")
         self.groups_var = tk.StringVar(value="未选择")
         self.info_var = tk.StringVar(value="")
+        self.data_var.trace_add("write", lambda *a: self._save_simple("data_root", self.data_var.get().strip()))
+        self.output_var.trace_add("write", lambda *a: self._save_simple("output_dir", self.output_var.get().strip()))
 
         # ---- 卡片 1：QQ 数据 ----
         c1 = self._card(wrap)
@@ -532,6 +534,13 @@ class App:
         try:
             fmts = [k for k, v in self.fmt_vars.items() if v.get()]
             self.cfg["formats"] = fmts
+            engine.save_config(self.cfg)
+        except Exception:
+            pass
+
+    def _save_simple(self, key: str, value: str):
+        try:
+            self.cfg[key] = value
             engine.save_config(self.cfg)
         except Exception:
             pass
