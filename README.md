@@ -33,7 +33,7 @@
 
 ## 工作文件（%LOCALAPPDATA%\QQPromptCollector\）
 
-- `config.json`：界面设置（主题、数据目录、账号、输出目录、已选群聊、输出格式）——勾选后立刻保存
+- `config.json`：界面设置（主题、数据目录、账号、输出目录、已选群聊、输出格式、**窗口大小与位置**）——勾选后立刻保存
 - `rules.toml` / `RULES.md`：识别规则与说明
 - `work\nt_msg_plain.db`：解密后的临时副本（约 3GB），可以随时删，下次运行会重新生成
 - `work\prompt_records.jsonl`：已收提示词的内部归档（删了不影响以后的新记录；同一天有新命中时会按天重写 md）

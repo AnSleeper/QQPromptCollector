@@ -1,6 +1,8 @@
 # 打包产物 / 构建缓存不进仓库
 dist/
+dist_v*/
 build/
+build_v*/
 __pycache__/
 *.pyc
 *.spec

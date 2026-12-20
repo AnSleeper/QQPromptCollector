@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import json
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -186,20 +187,23 @@ class App:
         self.accounts: list[dict] = []
         self.current_uin = ""
         self.secret_cache: dict = {}
+        self._geom_after = None
+        self._geom_ready = False
 
         tname = self.cfg.get("theme", "dark")
         self.theme_name = tname if tname in ("dark", "light") else "dark"
         ctk.set_appearance_mode(self.theme_name)
 
         root.title(f"QQ 群聊提示词收集器  v{engine.APP_VERSION}")
-        root.geometry("720x650")
-        root.minsize(660, 580)
+        root.geometry(self._saved_geometry() or "760x720+80+60")
+        root.minsize(700, 660)
         root.configure(fg_color=C_BG)
         try:
             root.iconbitmap(default=resource_path("icon.ico"))
         except Exception:
             pass
         root.after(80, lambda: apply_titlebar(root, self.theme_name == "dark"))
+        root.after(200, self._enable_geometry_saving)
 
         self._build()
         try:
@@ -215,6 +219,55 @@ class App:
         self._detect(initial=True)
         root.after(100, self._poll)
         root.after(1500, self._auto_check_update)
+
+    # ---------------- 窗口尺寸/位置记忆 ----------------
+    def _saved_geometry(self) -> str:
+        g = str(self.cfg.get("window_geometry") or "")
+        m = re.fullmatch(r"(\d+)x(\d+)([+-]\d+)([+-]\d+)", g)
+        if not m:
+            return ""
+        w, h = int(m.group(1)), int(m.group(2))
+        if w < 700 or h < 660 or w > 5000 or h > 5000:
+            return ""
+        return g
+
+    def _enable_geometry_saving(self):
+        try:
+            self.root.bind("<Configure>", self._on_geometry_change)
+        except Exception:
+            pass
+        try:
+            self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        except Exception:
+            pass
+        self._geom_ready = True
+
+    def _on_geometry_change(self, _event=None):
+        if not self._geom_ready:
+            return
+        if self._geom_after:
+            try:
+                self.root.after_cancel(self._geom_after)
+            except Exception:
+                pass
+        self._geom_after = self.root.after(700, self._save_geometry)
+
+    def _save_geometry(self):
+        self._geom_after = None
+        try:
+            g = self.root.geometry()
+            if re.fullmatch(r"\d+x\d+[+-]\d+[+-]\d+", g):
+                self.cfg["window_geometry"] = g
+                engine.save_config(self.cfg)
+        except Exception:
+            pass
+
+    def _on_close(self):
+        self._save_geometry()
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
 
     # ---------------- 构建界面 ----------------
     def _card(self, parent) -> ctk.CTkFrame:
@@ -235,13 +288,22 @@ class App:
                      text_color=C_FG, anchor="w").pack(anchor="w")
         ctk.CTkLabel(title_box, text="自动收集群聊里的跑图提示词 · 只读本机 QQ 数据库",
                      font=(FONT, 12), text_color=C_SUB, anchor="w").pack(anchor="w")
+        head_right = ctk.CTkFrame(head, fg_color="transparent")
+        head_right.pack(side="right", pady=6)
+        self.update_btn = ctk.CTkButton(
+            head_right, text="检查更新", command=self._on_check_update,
+            width=86, height=30, corner_radius=15, fg_color="transparent",
+            border_width=1, border_color=C_BORDER, hover_color=C_BTN,
+            text_color=C_SUB, font=(FONT, 12),
+        )
+        self.update_btn.pack(side="left", padx=(0, 8))
         self.theme_btn = ctk.CTkButton(
-            head, text=self._theme_btn_text(), command=self._toggle_theme,
+            head_right, text=self._theme_btn_text(), command=self._toggle_theme,
             width=92, height=30, corner_radius=15, fg_color="transparent",
             border_width=1, border_color=C_BORDER, hover_color=C_BTN,
             text_color=C_SUB, font=(FONT, 12),
         )
-        self.theme_btn.pack(side="right", pady=6)
+        self.theme_btn.pack(side="left")
 
         # ---- 变量 ----
         self.data_var = tk.StringVar()
@@ -360,7 +422,6 @@ class App:
         foot.pack(fill="x", pady=(8, 0))
         ctk.CTkLabel(foot, text="识别规则：rules.toml（可用自己的 AI 改）", font=(FONT, 11),
                      text_color=C_SUB).pack(side="left")
-        _small_btn(foot, "检查更新", self._on_check_update, 78).pack(side="right", padx=(6, 0))
         _small_btn(foot, "规则说明", self._open_rules_doc, 78).pack(side="right", padx=(6, 0))
         _small_btn(foot, "编辑规则", self._open_rules, 78).pack(side="right")
 
@@ -764,6 +825,7 @@ class App:
                         self._log(f"启动更新脚本失败：{exc}")
                         messagebox.showwarning("提示", f"启动更新脚本失败：{exc}")
                     try:
+                        self._save_geometry()
                         self.root.destroy()
                     except Exception:
                         pass
