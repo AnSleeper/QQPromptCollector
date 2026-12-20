@@ -31,7 +31,7 @@ from ntqq_exporter.frida_hook import HOOK_SCRIPT, locate_key_functions  # noqa: 
 import rules  # noqa: E402
 
 APP_NAME = "QQPromptCollector"
-APP_VERSION = "1.0.7"
+APP_VERSION = "1.0.8"
 INTERVAL = 60  # 仅供参考：定时循环已注释停用
 
 DEFAULT_FORMATS = ["md"]  # 默认只勾 md；界面里可多选
@@ -463,39 +463,58 @@ def qq_pids() -> list[int]:
     return [p.pid for p in procs if (p.name or "").lower() == "qq.exe"]
 
 
+def _wrapper_modules(pid: int) -> list[dict]:
+    """列出某 QQ 进程已加载的 wrapper.node 模块信息（name/path/base/size）。"""
+    frida = _frida()
+    dev = frida.get_local_device()
+    try:
+        sess = dev.attach(pid)
+    except Exception:
+        return []
+    mods: list = []
+    try:
+        try:
+            sc = sess.create_script(
+                "var ms=Process.enumerateModules()"
+                ".filter(m=>m.name.toLowerCase().indexOf('wrapper')>=0);"
+                "send(ms.map(m=>({name:m.name,path:m.path,base:m.base.toString(),size:m.size})));"
+            )
+            sc.on("message", lambda m, d: mods.extend(m.get("payload") or []))
+            sc.load()
+            time.sleep(0.3)
+        except Exception:
+            pass
+    finally:
+        try:
+            sess.detach()
+        except Exception:
+            pass
+    return mods
+
+
 def find_main_process() -> int | None:
     """加载了 wrapper.node 的那个 QQ 进程才是主进程。"""
-    frida = _frida()
     pids = qq_pids()
     if not pids:
         return None
-    dev = frida.get_local_device()
     for pid in pids:
-        try:
-            sess = dev.attach(pid)
-        except Exception:
-            continue
-        try:
-            mods: list = []
-            try:
-                sc = sess.create_script(
-                    "send(Process.enumerateModules()"
-                    ".filter(m => m.name.toLowerCase().indexOf('wrapper') >= 0)"
-                    ".map(m => m.name));"
-                )
-                sc.on("message", lambda m, d: mods.extend(m.get("payload") or []))
-                sc.load()
-                time.sleep(0.3)
-            except Exception:
-                pass
-        finally:
-            try:
-                sess.detach()
-            except Exception:
-                pass
-        if mods:
+        if _wrapper_modules(pid):
             return pid
     return pids[0]
+
+
+def loaded_wrapper_path(pid: int) -> str | None:
+    """运行中 QQ 实际加载的 wrapper.node 文件路径。
+
+    QQ 自动更新会先把新版本目录下载到 `versions\\`，但进程没重启时仍在用
+    旧版 `wrapper.node`。按目录名挑"最新版"会选到尚未生效的新文件，
+    用它的 RVA 挂钩会错位、永远等不到口令。
+    """
+    for m in _wrapper_modules(pid):
+        p = (m.get("path") or "").strip()
+        if p and Path(p).is_file():
+            return p
+    return None
 
 
 def grab_key(wrapper_path: str, target_db: str, timeout: int = 90, on_log=None) -> bytes:
@@ -508,14 +527,32 @@ def grab_key(wrapper_path: str, target_db: str, timeout: int = 90, on_log=None) 
                 pass
 
     frida = _frida()
-    try:
-        specs = locate_key_functions(wrapper_path)
-    except Exception as exc:
-        raise EngineError(f"无法解析 wrapper.node：{exc}") from exc
-
     pid = find_main_process()
     if not pid:
         raise EngineError("没有检测到运行中的 QQ。请先打开 QQ 并登录后再试。")
+
+    # QQ 自动更新后，磁盘上可能已下载新版本目录，但运行中的进程仍在使用旧版
+    # wrapper.node；必须按进程实际加载的文件定位函数，否则 RVA 错位抓不到口令。
+    runtime_wrapper = None
+    try:
+        runtime_wrapper = loaded_wrapper_path(pid)
+    except Exception:
+        runtime_wrapper = None
+
+    locate_path = runtime_wrapper or wrapper_path
+    if (runtime_wrapper and wrapper_path
+            and os.path.normcase(runtime_wrapper) != os.path.normcase(wrapper_path)):
+        _log(f"运行中的 QQ 与磁盘最新版不一致，按实际加载的 wrapper.node 挂钩：{runtime_wrapper}")
+    try:
+        specs = locate_key_functions(locate_path)
+    except Exception as exc:
+        if locate_path != wrapper_path:
+            try:
+                specs = locate_key_functions(wrapper_path)
+            except Exception as exc2:
+                raise EngineError(f"无法解析 wrapper.node：{exc2}") from exc2
+        else:
+            raise EngineError(f"无法解析 wrapper.node：{exc}") from exc
 
     _log(f"已连接 QQ 主进程（PID {pid}），挂钩等待口令…")
     _log("提示：如果几秒内没反应，请在 QQ 里点开任意一个群聊窗口（或消息管理器），会立刻触发。")
