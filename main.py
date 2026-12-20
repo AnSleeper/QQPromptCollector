@@ -195,8 +195,8 @@ class App:
         ctk.set_appearance_mode(self.theme_name)
 
         root.title(f"QQ 群聊提示词收集器  v{engine.APP_VERSION}")
-        root.geometry(self._saved_geometry() or "760x720+80+60")
-        root.minsize(700, 660)
+        root.geometry(self._saved_geometry() or "780x820+80+40")
+        root.minsize(720, 760)
         root.configure(fg_color=C_BG)
         try:
             root.iconbitmap(default=resource_path("icon.ico"))
@@ -227,7 +227,7 @@ class App:
         if not m:
             return ""
         w, h = int(m.group(1)), int(m.group(2))
-        if w < 700 or h < 660 or w > 5000 or h > 5000:
+        if w < 720 or h < 760 or w > 5000 or h > 5000:
             return ""
         return g
 
