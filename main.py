@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import traceback
+import webbrowser
 from pathlib import Path
 
 import tkinter as tk
@@ -23,6 +24,7 @@ from tkinter import filedialog, messagebox
 import customtkinter as ctk
 
 import engine
+import updater
 
 # ---------------------------------------------------------------- 配色（light, dark）
 C_BG = ("#f1f3f6", "#131519")
@@ -206,8 +208,13 @@ class App:
                 self._log("⚠ " + msg)
         except Exception:
             pass
+        try:
+            updater.cleanup_old_updates()
+        except Exception:
+            pass
         self._detect(initial=True)
         root.after(100, self._poll)
+        root.after(1500, self._auto_check_update)
 
     # ---------------- 构建界面 ----------------
     def _card(self, parent) -> ctk.CTkFrame:
@@ -309,11 +316,15 @@ class App:
             row=3, column=0, sticky="w", padx=(14, 8), pady=(4, 10))
         fmt_row = ctk.CTkFrame(c2, fg_color="transparent")
         fmt_row.grid(row=3, column=1, columnspan=2, sticky="w", pady=(4, 10))
-        saved_fmts = self.cfg.get("formats") or engine.DEFAULT_FORMATS
+        saved_fmts = self.cfg.get("formats", engine.DEFAULT_FORMATS)
+        if "formats" not in self.cfg:
+            self.cfg["formats"] = list(saved_fmts)
+            engine.save_config(self.cfg)
         self.fmt_vars: dict[str, tk.BooleanVar] = {}
         for name in engine.SUPPORTED_FORMATS:
             v = tk.BooleanVar(value=(name in saved_fmts))
             self.fmt_vars[name] = v
+            v.trace_add("write", lambda *a, n=name: self._save_formats())
             ctk.CTkCheckBox(
                 fmt_row, text=name, variable=v, checkbox_width=17, checkbox_height=17,
                 corner_radius=4, border_width=2, border_color=C_SUB,
@@ -347,6 +358,7 @@ class App:
         foot.pack(fill="x", pady=(8, 0))
         ctk.CTkLabel(foot, text="识别规则：rules.toml（可用自己的 AI 改）", font=(FONT, 11),
                      text_color=C_SUB).pack(side="left")
+        _small_btn(foot, "检查更新", self._on_check_update, 78).pack(side="right", padx=(6, 0))
         _small_btn(foot, "规则说明", self._open_rules_doc, 78).pack(side="right", padx=(6, 0))
         _small_btn(foot, "编辑规则", self._open_rules, 78).pack(side="right")
 
@@ -382,7 +394,72 @@ class App:
         except Exception:
             pass
 
-    # ---------------- 规则文件 ----------------
+    # ---------------- 自动更新 ----------------
+    def _auto_check_update(self):
+        """启动时静默查一次；发现新版本再弹窗。"""
+        def work():
+            try:
+                info = updater.check_update(engine.APP_VERSION)
+            except Exception:
+                return
+            if info.get("available"):
+                self.q.put(("update_available", info))
+            elif info.get("error") and "还没有发布版本" not in info["error"]:
+                self.q.put(("log", "检查更新：" + info["error"]))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_check_update(self):
+        self._log("正在检查更新…")
+        def work():
+            try:
+                info = updater.check_update(engine.APP_VERSION)
+                self.q.put(("update_checked", info))
+            except Exception as exc:
+                self.q.put(("error", f"检查更新出错：{exc}"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_update_dialog(self, info: dict):
+        try:
+            latest = info.get("latest") or ""
+            notes = (info.get("notes") or "").strip() or "（无更新说明）"
+            if not getattr(sys, "frozen", False):
+                self._log(f"发现新版本 {latest}（源码运行，不自动替换）；发布页：{info.get('html_url')}")
+                return
+            ans = messagebox.askyesnocancel(
+                "发现新版本",
+                f"当前版本：v{engine.APP_VERSION}\n最新版本：{latest}\n\n"
+                f"更新说明：\n{notes[:400]}\n\n"
+                "是：立即下载并更新\n否：打开发布页\n取消：稍后再说",
+            )
+            if ans is True:
+                self._start_download_update(info)
+            elif ans is False:
+                webbrowser.open(info.get("html_url") or f"https://github.com/{updater.REPO}/releases/latest")
+        except Exception as exc:
+            self._log(f"更新提示失败：{exc}")
+
+    def _start_download_update(self, info: dict):
+        url = info.get("asset_url") or ""
+        if not url:
+            messagebox.showwarning("提示", "该版本没有可下载的 zip 安装包，已打开发布页。")
+            webbrowser.open(info.get("html_url") or f"https://github.com/{updater.REPO}/releases/latest")
+            return
+        self._set_busy(True)
+        self.status_var.set("正在下载更新…")
+        def work():
+            try:
+                tmp = updater.temp_update_dir()
+                def prog(n):
+                    self.q.put(("status", f"正在下载更新… {n // (1024 * 1024)} MB"))
+                zpath = updater.download_update(url, tmp, on_progress=prog)
+                bat = updater.apply_update(zpath, on_log=lambda m: self.q.put(("log", m)))
+                self.q.put(("update_ready", bat))
+            except Exception as exc:
+                self.q.put(("error", f"更新失败：{exc}"))
+            finally:
+                self.q.put(("finished", None))
+        threading.Thread(target=work, daemon=True).start()
+
     def _open_rules(self):
         try:
             engine.init_rules()
@@ -446,10 +523,23 @@ class App:
                 break
         self.acct_combo.set(vals[idx])
         self.current_uin = self.accounts[idx]["uin"]
+        if self.cfg.get("account") != self.current_uin:
+            self.cfg["account"] = self.current_uin
+            engine.save_config(self.cfg)
         self._update_groups_label()
+
+    def _save_formats(self):
+        try:
+            fmts = [k for k, v in self.fmt_vars.items() if v.get()]
+            self.cfg["formats"] = fmts
+            engine.save_config(self.cfg)
+        except Exception:
+            pass
 
     def _on_account(self, value: str):
         self.current_uin = (value or "").strip().split()[0] if value else ""
+        self.cfg["account"] = self.current_uin
+        engine.save_config(self.cfg)
         self._update_groups_label()
 
     def _update_groups_label(self):
@@ -520,7 +610,6 @@ class App:
         if not fmts:
             messagebox.showwarning("提示", "至少勾选一种输出格式（比如 md）。")
             return
-        self.cfg["data_root"] = data
         self.cfg["account"] = uin
         self.cfg["output_dir"] = out
         self.cfg["formats"] = fmts
@@ -647,6 +736,29 @@ class App:
                     self._on_error(payload)
                 elif kind == "groups_updated":
                     self._update_groups_label()
+                elif kind == "update_available":
+                    self._show_update_dialog(payload)
+                elif kind == "update_checked":
+                    info = payload
+                    if info.get("available"):
+                        self._show_update_dialog(info)
+                    elif info.get("error"):
+                        self._log("检查更新：" + info["error"])
+                    else:
+                        self._log(f"已是最新版本（v{engine.APP_VERSION}）")
+                elif kind == "update_ready":
+                    bat = payload
+                    messagebox.showinfo("更新已下载", "新版本已下载完成。程序将退出并在后台完成替换，随后自动重启。")
+                    try:
+                        updater.start_apply(bat)
+                    except Exception as exc:
+                        self._log(f"启动更新脚本失败：{exc}")
+                        messagebox.showwarning("提示", f"启动更新脚本失败：{exc}")
+                    try:
+                        self.root.destroy()
+                    except Exception:
+                        pass
+                    return
                 elif kind == "ask_groups":
                     groups, sel, holder = payload
                     try:
