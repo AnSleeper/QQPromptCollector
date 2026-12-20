@@ -180,24 +180,8 @@ def _looks_like_text(value: str) -> bool:
     return printable >= len(value) * 0.9
 
 
-def decode_message(blob: bytes | None) -> dict[str, Any]:
-    """把一条 `40800` 消息体解成结构化字典。
-
-    返回键：type（类型编号）、kind（类型名）、text（正文）、sender_uid、
-    nickname、timestamp。任何一层解析失败都返回空结果，不抛异常。
-    """
-    empty = {"type": None, "kind": "", "text": "", "sender_uid": "", "nickname": "", "timestamp": None}
-    if not blob:
-        return empty
-
-    outer = parse_fields(blob)
-    if not outer or 40800 not in outer:
-        return empty
-
-    inner = parse_fields(outer[40800][0])
-    if not inner:
-        return empty
-
+def _element_text(inner: dict[int, list[Any]]) -> tuple[Any, str]:
+    """解析单个 MsgContent 元素，返回 (type, text)。"""
     mtype = inner.get(F_TYPE, [None])[0]
 
     if mtype == 1:
@@ -227,15 +211,74 @@ def decode_message(blob: bytes | None) -> dict[str, Any]:
         text = "[合并转发]"
     else:
         text = _first_text(inner, F_TEXT) or _first_text(inner, F_SYS_TEXT)
+    return mtype, text
 
-    sender = _first_text(inner, F_SENDER) or _first_text(inner, F_SENDER2)
-    nickname = _first_text(inner, F_GROUP_NICK) or _first_text(inner, F_NICK)
 
-    ts = inner.get(F_TIMESTAMP, [None])[0]
+def _is_placeholder(text: str) -> bool:
+    t = (text or "").strip()
+    if not t:
+        return True
+    if t.startswith("[系统]"):
+        return True
+    return t in {
+        "[图片]", "[引用]", "[卡片]", "[文件]", "[表情]",
+        "[系统消息]", "[小程序]", "[群通知]", "[合并转发]",
+    }
+
+
+def decode_message(blob: bytes | None) -> dict[str, Any]:
+    """把一条 `40800` 消息体解成结构化字典。
+
+    NTQQ 的 40800 是 repeated：一条消息可能含图片 + @ + 文本等多个元素。
+    这里遍历所有元素，把真正的文本合并；只有占位符时保留占位符供展示。
+    返回键：type（首个有正文元素的类型）、kind、text、sender_uid、
+    nickname、timestamp。任何一层解析失败都返回空结果，不抛异常。
+    """
+    empty = {"type": None, "kind": "", "text": "", "sender_uid": "", "nickname": "", "timestamp": None}
+    if not blob:
+        return empty
+
+    outer = parse_fields(blob)
+    if not outer or 40800 not in outer:
+        return empty
+
+    sender = nickname = ""
+    ts = None
+    parts: list[str] = []
+    seen: set[str] = set()
+    first_type = None
+    first_placeholder = ""
+
+    for elem in outer[40800]:
+        inner = parse_fields(elem)
+        if not inner:
+            continue
+        mtype, text = _element_text(inner)
+        if not sender:
+            sender = _first_text(inner, F_SENDER) or _first_text(inner, F_SENDER2)
+        if not nickname:
+            nickname = _first_text(inner, F_GROUP_NICK) or _first_text(inner, F_NICK)
+        if ts is None:
+            ts = inner.get(F_TIMESTAMP, [None])[0]
+
+        if _is_placeholder(text):
+            if not first_placeholder:
+                first_placeholder = text.strip()
+            continue
+        if first_type is None:
+            first_type = mtype
+        clean = text.strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            parts.append(clean)
+
+    text = "\n".join(parts) if parts else first_placeholder
+    if first_type is None:
+        first_type = next((parse_fields(e).get(F_TYPE, [None])[0] for e in outer[40800]), None)
 
     return {
-        "type": mtype,
-        "kind": TYPE_LABELS.get(mtype, "other" if mtype is not None else ""),
+        "type": first_type,
+        "kind": TYPE_LABELS.get(first_type, "other" if first_type is not None else ""),
         "text": text,
         "sender_uid": sender,
         "nickname": nickname,
