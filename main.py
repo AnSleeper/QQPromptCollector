@@ -969,13 +969,6 @@ class App:
             plain = wd / "nt_msg_plain.db"
             gout = wd / "group_info_plain.db"
 
-            self._post("status", "正在解密消息数据库（约 15~30 秒）…")
-            engine.decrypt_to(acct["db"], str(plain), key)
-            try:
-                engine.load_group_list(acct, key, wd)  # 刷新群信息/昵称表
-            except Exception:
-                pass
-
             start_date = self.cfg.get("scan_start_date", "")
             min_ts = None
             if start_date:
@@ -988,11 +981,34 @@ class App:
                 self.cfg["scan_start_reset"] = False
                 engine.save_config(self.cfg)
 
-            self._post("status", "正在扫描新消息…")
-            stats = engine.scan_plain_db(
-                plain, gout, acct, groups, Path(out),
-                on_log=lambda m: self._post("log", m), formats=fmts, min_ts=min_ts,
-            )
+            stats = None
+            last_err = None
+            for attempt in range(3):
+                if attempt == 0:
+                    self._post("status", "正在解密消息数据库（约 15~30 秒）…")
+                else:
+                    self._post("status", f"快照不完整，正在重新解密（第 {attempt + 1} 次）…")
+                engine.decrypt_to(acct["db"], str(plain), key)
+                try:
+                    engine.load_group_list(acct, key, wd)  # 刷新群信息/昵称表
+                except Exception:
+                    pass
+                self._post("status", "正在扫描新消息…")
+                try:
+                    stats = engine.scan_plain_db(
+                        plain, gout, acct, groups, Path(out),
+                        on_log=lambda m: self._post("log", m), formats=fmts, min_ts=min_ts,
+                    )
+                    break
+                except engine.ScanDatabaseError as exc:
+                    last_err = exc
+                    self._post("log", f"快照校验失败：{exc}；可能 QQ 正在写入数据库，重新解密再试…")
+                    time.sleep(1.5)
+            if stats is None:
+                raise engine.EngineError(
+                    f"连续 3 次解密出的快照都不完整：{last_err}\n"
+                    "QQ 可能正在频繁写入数据库，请稍等片刻再点一次运行。"
+                )
             self._post("done", stats)
             self._post("snapshot_refresh", None)
         except engine.EngineError as exc:
