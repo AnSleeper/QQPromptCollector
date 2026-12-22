@@ -168,16 +168,94 @@ def resolve_key(db_path: str, secrets, *, raw_key: bool = False,
     )
 
 
+WAL_HEADER_SIZE = 32
+WAL_FRAME_HEADER_SIZE = 24
+_WAL_MAGICS = (0x377F0682, 0x377F0683)
+
+
+def apply_wal_to_plain(plain_db: str, wal_path: str, key: bytes) -> dict:
+    """把 SQLCipher `-wal` 里已提交的页解密后合并进明文库。
+
+    只读主库时，主库可能处于 checkpoint 中间态（B 树/索引页跨代），
+    SQLite 会报 `database disk image is malformed`。WAL 保存着最新已提交的页，
+    逐帧解密覆盖回去后才是 QQ 正在使用的状态。
+    """
+    result = {"frames": 0, "applied": 0, "size_pages": 0}
+    try:
+        with open(wal_path, "rb") as fh:
+            head = fh.read(WAL_HEADER_SIZE)
+            if len(head) < WAL_HEADER_SIZE:
+                return result
+            magic, _fmt, page_size, _ckpt, salt1, salt2, _c1, _c2 = struct.unpack(
+                ">IIIIIIII", head
+            )
+            if magic not in _WAL_MAGICS or page_size != PAGE_SIZE:
+                return result
+            frames: list[tuple[int, int, bytes]] = []
+            while True:
+                fhdr = fh.read(WAL_FRAME_HEADER_SIZE)
+                if len(fhdr) < WAL_FRAME_HEADER_SIZE:
+                    break
+                pgno, dbsize, fs1, fs2, _fc1, _fc2 = struct.unpack(">IIIIII", fhdr)
+                data = fh.read(PAGE_SIZE)
+                if len(data) < PAGE_SIZE:
+                    break
+                if fs1 != salt1 or fs2 != salt2:
+                    break  # 旧代 WAL 帧，到此为止
+                frames.append((pgno, dbsize, data))
+    except OSError:
+        return result
+    result["frames"] = len(frames)
+
+    if not frames:
+        return result
+
+    # 只应用到最后一条提交帧（dbsize>0 表示该帧之后是一个完整事务）
+    last_commit = -1
+    for i, (_pgno, dbsize, _data) in enumerate(frames):
+        if dbsize > 0:
+            last_commit = i
+    if last_commit < 0:
+        return result
+    committed = frames[:last_commit + 1]
+    final_pages = committed[-1][1]
+    result["size_pages"] = final_pages
+
+    applied = 0
+    try:
+        with open(plain_db, "r+b") as out:
+            for pgno, _dbsize, data in committed:
+                if pgno <= 0:
+                    continue
+                try:
+                    page = _decrypt_page(data, key, pgno)
+                except Exception:
+                    continue
+                out.seek((pgno - 1) * PAGE_SIZE)
+                out.write(page)
+                applied += 1
+            if final_pages:
+                out.truncate(final_pages * PAGE_SIZE)
+    except OSError:
+        pass
+    result["applied"] = applied
+    return result
+
+
 def decrypt_database(src: str, dst: str, secrets, *, raw_key: bool = False,
                      iterations: int = KDF_ITERATIONS,
                      hash_name: str = KDF_HASH,
                      chunk_pages: int = 8192,
-                     progress=None) -> dict:
+                     progress=None,
+                     merge_wal: bool = False) -> dict:
     """把加密库解成明文 SQLite。
 
     `secrets` 可以是单个 bytes，也可以是候选列表（key 命令一次会抓好几个）。
     逐个试解页 1，命中后整库流式解密——872 MB 的库实测约 4 秒，
     内存占用只有一个分块。
+
+    `merge_wal=True` 时顺带把同目录的 `-wal` 合并进明文库（QQ 开着时
+    主库可能处于 checkpoint 中间态，不合并 WAL 会有坏页）。
     """
     key, info = resolve_key(src, secrets, raw_key=raw_key,
                             iterations=iterations, hash_name=hash_name)
@@ -207,6 +285,12 @@ def decrypt_database(src: str, dst: str, secrets, *, raw_key: bool = False,
             if progress and done % chunk_pages == 0:
                 progress(done, total_pages)
 
+    wal_out = None
+    if merge_wal:
+        wal_path = src + "-wal"
+        if os.path.isfile(wal_path):
+            wal_out = apply_wal_to_plain(dst, wal_path, key)
+
     return {
         "src": src,
         "dst": dst,
@@ -216,6 +300,7 @@ def decrypt_database(src: str, dst: str, secrets, *, raw_key: bool = False,
         "kdf": info.get("mode"),
         "salt": info.get("salt"),
         "header_reserved": info.get("reserved"),
+        "wal": wal_out,
     }
 
 
