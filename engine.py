@@ -31,7 +31,7 @@ from ntqq_exporter.frida_hook import HOOK_SCRIPT, locate_key_functions  # noqa: 
 import rules  # noqa: E402
 
 APP_NAME = "QQPromptCollector"
-APP_VERSION = "1.0.8"
+APP_VERSION = "1.0.9"
 INTERVAL = 60  # 仅供参考：定时循环已注释停用
 
 DEFAULT_FORMATS = ["md"]  # 默认只勾 md；界面里可多选
@@ -40,6 +40,10 @@ SUPPORTED_FORMATS = ["md", "txt", "csv", "xlsx", "jsonl", "html"]
 
 class EngineError(Exception):
     """可直接展示给用户的错误。"""
+
+
+class ScanDatabaseError(EngineError):
+    """明文快照损坏（多为解密时 QQ 正在写入/checkpoint），调用方应重新解密后再扫。"""
 
 
 def app_root() -> Path:
@@ -620,7 +624,7 @@ def decrypt_to(src: str, dst: str, secret: bytes) -> None:
     Path(dst).parent.mkdir(parents=True, exist_ok=True)
     tmp = dst + ".tmp"
     try:
-        decrypt_database(str(src), tmp, [secret])
+        decrypt_database(str(src), tmp, [secret], merge_wal=True)
         os.replace(tmp, dst)
     finally:
         try:
@@ -800,8 +804,8 @@ def scan_plain_db(
                     f'select rowid,"40800" from group_msg_table where rowid in ({qs})',
                     [t[0] for t in targets],
                 ).fetchall())
-            except sqlite3.DatabaseError:
-                blobs = {}
+            except sqlite3.DatabaseError as exc:
+                raise ScanDatabaseError(f"快照损坏：{exc}") from exc
             for rowid, g, ts, sender in targets:
                 if not ts or int(ts) < 1577836800:  # 2020 前当脏数据
                     continue
@@ -836,12 +840,12 @@ def scan_plain_db(
                 new_cnt += 1
     except sqlite3.DatabaseError as exc:
         _log(f"扫描消息出错：{exc}")
+        raise ScanDatabaseError(f"快照损坏：{exc}") from exc
     finally:
         con.close()
-
-    # 记录断点（每个账号独立）
-    st.setdefault("accounts", {})[uin] = {"last_rowid": last_rowid}
-    _save_state(st)
+        # 记录断点（每个账号独立）：即使中途失败也保存已处理到的位置
+        st.setdefault("accounts", {})[uin] = {"last_rowid": last_rowid}
+        _save_state(st)
 
     if affected:
         _rebuild_days(recs, affected, out_dir, order, formats or ["md"], on_log)
