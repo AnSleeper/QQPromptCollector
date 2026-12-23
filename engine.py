@@ -32,7 +32,7 @@ from ntqq_exporter.frida_hook import HOOK_SCRIPT, locate_key_functions  # noqa: 
 import rules  # noqa: E402
 
 APP_NAME = "QQPromptCollector"
-APP_VERSION = "1.0.11"
+APP_VERSION = "1.0.12"
 INTERVAL = 60  # 仅供参考：定时循环已注释停用
 
 DEFAULT_FORMATS = ["md"]  # 默认只勾 md；界面里可多选
@@ -621,23 +621,42 @@ def grab_key(wrapper_path: str, target_db: str, timeout: int = 90, on_log=None) 
 
 
 # ---------------------------------------------------------------- 解密 / 群信息
+def _wal_salt(path: str) -> bytes | None:
+    """读 WAL 头部 salt（代数）；读不到返回 None。
+
+    只看 salt 不看 mtime：QQ 几乎每秒往 WAL 追加新帧，追加是安全的（取到的
+    只是某个更早的已提交时刻），只有 checkpoint 把 WAL 换代（salt 变）或
+    主库被改写才会让这次拷贝前后代次对不上。
+    """
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(24)
+    except OSError:
+        return None
+    if len(head) < 24:
+        return None
+    return head[16:24]
+
+
 def _copy_db_with_wal(src: str, dst: str) -> None:
     """先快速拷贝加密主库 + 同目录 -wal，再离线解密。
 
     QQ 在跑时主库/WAL 每几秒就可能被 checkpoint 改写；边读 3GB 边解密要十几秒，
     期间主库被改会把 B 树撕坏（database disk image is malformed）。
-    拷贝只要几秒，拷贝后源文件没变、整组拷贝互相一致，解密出来才是干净快照。
+    拷贝只要几秒；抄前/抄后比对「主库 mtime+size」与「WAL salt(代数)」，
+    拷贝期间主库被改写或 WAL 换代就重抄（WAL 只是追加不算变化）。
     """
     wal_src = src + "-wal"
     wal_dst = dst + "-wal"
     for _ in range(3):
         try:
             s0 = os.stat(src)
-            w0 = os.stat(wal_src) if os.path.isfile(wal_src) else None
         except OSError:
-            s0 = w0 = None
+            s0 = None
+        wal_has0 = os.path.isfile(wal_src)
+        wal0 = _wal_salt(wal_src) if wal_has0 else None
         shutil.copyfile(src, dst)
-        if w0 is not None:
+        if wal_has0:
             try:
                 shutil.copyfile(wal_src, wal_dst)
             except OSError:
@@ -653,15 +672,12 @@ def _copy_db_with_wal(src: str, dst: str) -> None:
                 pass
         try:
             s1 = os.stat(src)
-            w1 = os.stat(wal_src) if os.path.isfile(wal_src) else None
         except OSError:
             break
+        wal_has1 = os.path.isfile(wal_src)
+        wal1 = _wal_salt(wal_src) if wal_has1 else None
         same_main = s0 is not None and (s0.st_mtime_ns, s0.st_size) == (s1.st_mtime_ns, s1.st_size)
-        same_wal = (
-            (w0 is None and w1 is None)
-            or (w0 is not None and w1 is not None
-                and (w0.st_mtime_ns, w0.st_size) == (w1.st_mtime_ns, w1.st_size))
-        )
+        same_wal = wal0 == wal1 and wal_has0 == wal_has1
         if same_main and same_wal:
             break
 
