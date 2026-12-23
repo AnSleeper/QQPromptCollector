@@ -32,7 +32,7 @@ from ntqq_exporter.frida_hook import HOOK_SCRIPT, locate_key_functions  # noqa: 
 import rules  # noqa: E402
 
 APP_NAME = "QQPromptCollector"
-APP_VERSION = "1.0.10"
+APP_VERSION = "1.0.11"
 INTERVAL = 60  # 仅供参考：定时循环已注释停用
 
 DEFAULT_FORMATS = ["md"]  # 默认只勾 md；界面里可多选
@@ -871,8 +871,8 @@ def scan_plain_db(
 
     buckets = _day_buckets(lower_ts, int(time.time()))
     recs = load_archive()
+    pending: list[dict] = []
     con = sqlite3.connect(f"file:{plain_db}?mode=ro", uri=True)
-    ok = False
     try:
         cur = con.cursor()
         for b in buckets:
@@ -922,27 +922,31 @@ def scan_plain_db(
                         "nick": _nick(group_db, gid, sender or ""),
                         "text": clean, "score": r.get("score", 0),
                     }
-                    with open(archive_path(), "a", encoding="utf-8") as fh:
-                        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    pending.append(rec)
                     recs[(uin, rid)] = rec
                     affected.add(_fmt_ts(ts_i)[0])
                     new_cnt += 1
-        ok = True
     except sqlite3.DatabaseError as exc:
         _log(f"扫描消息出错：{exc}")
         raise ScanDatabaseError(f"快照损坏：{exc}") from exc
     finally:
         con.close()
-        if ok:
-            # 断点：扫描完成时刻；last_rowid 仅保留兼容字段
-            st.setdefault("accounts", {})[uin] = {
-                "last_rowid": max(last_rowid, max_rowid),
-                "last_scan_ts": int(time.time()),
-            }
-            _save_state(st)
 
+    # 方案A：全部日期桶都扫完、无异常才落盘（先攒后写）。
+    # 任何失败都会走到上面的 raise，pending 不写归档/不写 md/不动断点，
+    # 重试从头算 → 不会再出现「归档里有了、md 却没写」的半截状态。
     if affected:
         _rebuild_days(recs, affected, out_dir, order, formats or ["md"], on_log)
+    if pending:
+        with open(archive_path(), "a", encoding="utf-8") as fh:
+            for rec in pending:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    # 断点：扫描完成时刻；last_rowid 仅保留兼容字段
+    st.setdefault("accounts", {})[uin] = {
+        "last_rowid": max(last_rowid, max_rowid),
+        "last_scan_ts": int(time.time()),
+    }
+    _save_state(st)
     return {"new": new_cnt, "scanned": scanned, "days": sorted(affected)}
 
 
@@ -951,6 +955,8 @@ def _rebuild_days(recs: dict, dates: set, out_dir: Path, order: dict,
     out_dir.mkdir(parents=True, exist_ok=True)
     by_date: dict[str, list] = {}
     for r in recs.values():
+        if not r.get("ts"):
+            continue  # 归档里的脏行（缺时间戳）跳过，别让整次重建崩掉
         d = _fmt_ts(r["ts"])[0]
         if d in dates:
             by_date.setdefault(d, []).append(r)
