@@ -17,6 +17,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from datetime import date, timedelta
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -31,7 +32,7 @@ from ntqq_exporter.frida_hook import HOOK_SCRIPT, locate_key_functions  # noqa: 
 import rules  # noqa: E402
 
 APP_NAME = "QQPromptCollector"
-APP_VERSION = "1.0.9"
+APP_VERSION = "1.0.10"
 INTERVAL = 60  # 仅供参考：定时循环已注释停用
 
 DEFAULT_FORMATS = ["md"]  # 默认只勾 md；界面里可多选
@@ -620,18 +621,67 @@ def grab_key(wrapper_path: str, target_db: str, timeout: int = 90, on_log=None) 
 
 
 # ---------------------------------------------------------------- 解密 / 群信息
+def _copy_db_with_wal(src: str, dst: str) -> None:
+    """先快速拷贝加密主库 + 同目录 -wal，再离线解密。
+
+    QQ 在跑时主库/WAL 每几秒就可能被 checkpoint 改写；边读 3GB 边解密要十几秒，
+    期间主库被改会把 B 树撕坏（database disk image is malformed）。
+    拷贝只要几秒，拷贝后源文件没变、整组拷贝互相一致，解密出来才是干净快照。
+    """
+    wal_src = src + "-wal"
+    wal_dst = dst + "-wal"
+    for _ in range(3):
+        try:
+            s0 = os.stat(src)
+            w0 = os.stat(wal_src) if os.path.isfile(wal_src) else None
+        except OSError:
+            s0 = w0 = None
+        shutil.copyfile(src, dst)
+        if w0 is not None:
+            try:
+                shutil.copyfile(wal_src, wal_dst)
+            except OSError:
+                try:
+                    os.remove(wal_dst)
+                except OSError:
+                    pass
+        else:
+            try:
+                if os.path.exists(wal_dst):
+                    os.remove(wal_dst)
+            except OSError:
+                pass
+        try:
+            s1 = os.stat(src)
+            w1 = os.stat(wal_src) if os.path.isfile(wal_src) else None
+        except OSError:
+            break
+        same_main = s0 is not None and (s0.st_mtime_ns, s0.st_size) == (s1.st_mtime_ns, s1.st_size)
+        same_wal = (
+            (w0 is None and w1 is None)
+            or (w0 is not None and w1 is not None
+                and (w0.st_mtime_ns, w0.st_size) == (w1.st_mtime_ns, w1.st_size))
+        )
+        if same_main and same_wal:
+            break
+
+
 def decrypt_to(src: str, dst: str, secret: bytes) -> None:
     Path(dst).parent.mkdir(parents=True, exist_ok=True)
     tmp = dst + ".tmp"
+    cpy = dst + ".src.tmp"
+    cwal = cpy + "-wal"
     try:
-        decrypt_database(str(src), tmp, [secret], merge_wal=True)
+        _copy_db_with_wal(str(src), cpy)
+        decrypt_database(cpy, tmp, [secret], merge_wal=True)
         os.replace(tmp, dst)
     finally:
-        try:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-        except OSError:
-            pass
+        for p in (tmp, cpy, cwal):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
 
 
 def validate_key(db_path: str, secret: bytes) -> bool:
@@ -743,8 +793,19 @@ def _save_state(st: dict, path: Path | None = None) -> None:
 def reset_scan_progress(uin: str) -> None:
     """把指定账号的断点清零，用于起始日期变化后重扫。"""
     st = _load_state()
-    st.setdefault("accounts", {})[uin] = {"last_rowid": 0}
+    st.setdefault("accounts", {})[uin] = {"last_rowid": 0, "last_scan_ts": 0}
     _save_state(st)
+
+
+def _day_buckets(start_ts: int, end_ts: int) -> list[int]:
+    """本地日期桶列表：每天 00:00 的 epoch 秒（对应 40058 字段，且有索引）。"""
+    d = date.fromtimestamp(start_ts)
+    end = date.fromtimestamp(end_ts)
+    out: list[int] = []
+    while d <= end and len(out) < 4000:
+        out.append(int(time.mktime((d.year, d.month, d.day, 0, 0, 0, 0, 0, -1))))
+        d += timedelta(days=1)
+    return out
 
 
 def scan_plain_db(
@@ -752,7 +813,13 @@ def scan_plain_db(
     groups: list[dict], out_dir: Path, on_log=None, formats: list[str] | None = None,
     min_ts: int | None = None,
 ) -> dict:
-    """从已解密的 nt_msg_plain.db 扫描新提示词，追加归档并重写受影响日期。"""
+    """按「群 + 日期桶(40058)」扫描提示词，追加归档并重写受影响日期。
+
+    不用 rowid 当增量游标：QQ 的 rowid 会回跳（新消息可能拿到比旧消息更小的
+    rowid），`rowid > last_rowid` 会整批漏掉新消息。改成按群+当天桶走
+    (40027,40058) 索引扫，用归档 (uin,rowid) 去重；断点记 last_scan_ts
+    （扫描完成时刻），下次从它往前留 2 天重叠重扫，避免跨天/延迟入库漏消息。
+    """
     def _log(msg):
         if on_log:
             try:
@@ -767,85 +834,112 @@ def scan_plain_db(
     new_cnt = 0
     affected: set[str] = set()
     scanned = 0
+    max_rowid = 0
 
     st = _load_state()
-    acct_st = st.get("accounts", {})
-    last_rowid = int(acct_st.get(uin, {}).get("last_rowid", 0))
+    acct_st = st.get("accounts", {}).get(uin, {}) or {}
+    last_rowid = int(acct_st.get("last_rowid", 0) or 0)
+    last_scan_ts = acct_st.get("last_scan_ts")
+    try:
+        last_scan_ts = int(last_scan_ts) if last_scan_ts else 0
+    except (TypeError, ValueError):
+        last_scan_ts = 0
 
+    # 下界：有 last_scan_ts 从它往前 2 天重叠；否则从起始日期（或最早消息）开始
+    lower_ts: int | None = min_ts
+    if last_scan_ts > 0:
+        overlap = last_scan_ts - 2 * 86400
+        lower_ts = overlap if min_ts is None else max(int(min_ts), overlap)
+
+    if lower_ts is None:
+        # 不限日期：从各目标群最早一条消息的日期桶开始（走索引，快）
+        con0 = sqlite3.connect(f"file:{plain_db}?mode=ro", uri=True)
+        try:
+            for gid in gids:
+                r = con0.execute(
+                    'select min("40058") from group_msg_table where "40027"=?', (gid,)
+                ).fetchone()
+                if r and r[0]:
+                    v = int(r[0])
+                    lower_ts = v if lower_ts is None else min(lower_ts, v)
+        except sqlite3.DatabaseError:
+            pass
+        finally:
+            con0.close()
+    if lower_ts is None:
+        lower_ts = int(time.time())
+
+    buckets = _day_buckets(lower_ts, int(time.time()))
     recs = load_archive()
     con = sqlite3.connect(f"file:{plain_db}?mode=ro", uri=True)
+    ok = False
     try:
         cur = con.cursor()
-        while True:
-            rows = cur.execute(
-                'select rowid,"40027","40050","40020" from group_msg_table '
-                'where rowid > ? order by rowid limit 400', (last_rowid,)
-            ).fetchall()
-            if not rows:
-                break
-            targets = []
-            for rowid, grp, ts, sender in rows:
-                scanned += 1
-                if rowid > last_rowid:
-                    last_rowid = rowid
-                if min_ts is not None and (not ts or int(ts) < min_ts):
-                    continue
+        for b in buckets:
+            for gid in gids:
                 try:
-                    g = int(grp)
-                except Exception:
-                    continue
-                if g in order and (uin, int(rowid)) not in recs:
-                    targets.append((int(rowid), g, ts, sender))
-            if not targets:
-                continue
-            qs = ",".join("?" * len(targets))
-            try:
-                blobs = dict(cur.execute(
-                    f'select rowid,"40800" from group_msg_table where rowid in ({qs})',
-                    [t[0] for t in targets],
-                ).fetchall())
-            except sqlite3.DatabaseError as exc:
-                raise ScanDatabaseError(f"快照损坏：{exc}") from exc
-            for rowid, g, ts, sender in targets:
-                if not ts or int(ts) < 1577836800:  # 2020 前当脏数据
-                    continue
-                if min_ts is not None and int(ts) < min_ts:
-                    continue
-                try:
-                    d = decode_message(blobs.get(rowid))
-                except Exception:
-                    continue
-                if d.get("type") not in (1, 2) and not d.get("text"):
-                    continue
-                text = d.get("text") or ""
-                if not text:
-                    continue
-                r = rules.classify(text)
-                if not r.get("ok"):
-                    continue
-                clean = rules.strip_prefix(text).strip()
-                if not clean:
-                    continue
-                rec = {
-                    "uin": uin, "rowid": int(rowid), "grp": g,
-                    "gname": gnames.get(g, str(g)),
-                    "ts": int(ts), "sender": sender or "",
-                    "nick": _nick(group_db, g, sender or ""),
-                    "text": clean, "score": r.get("score", 0),
-                }
-                with open(archive_path(), "a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                recs[(uin, int(rowid))] = rec
-                affected.add(_fmt_ts(ts)[0])
-                new_cnt += 1
+                    rows = cur.execute(
+                        'select rowid,"40050","40020","40800" from group_msg_table '
+                        'where "40027"=? and "40058"=?', (gid, b)
+                    ).fetchall()
+                except sqlite3.DatabaseError as exc:
+                    day_s = time.strftime("%Y-%m-%d", time.localtime(b))
+                    raise ScanDatabaseError(f"快照损坏（群 {gid} 日期 {day_s}）：{exc}") from exc
+                for rowid, ts, sender, blob in rows:
+                    scanned += 1
+                    try:
+                        ts_i = int(ts)
+                        rid = int(rowid)
+                    except (TypeError, ValueError):
+                        continue
+                    if not ts_i or ts_i < 1577836800:  # 2020 前当脏数据
+                        continue
+                    if min_ts is not None and ts_i < int(min_ts):
+                        continue
+                    if rid > max_rowid:
+                        max_rowid = rid
+                    if (uin, rid) in recs:
+                        continue
+                    try:
+                        d = decode_message(blob)
+                    except Exception:
+                        continue
+                    if d.get("type") not in (1, 2) and not d.get("text"):
+                        continue
+                    text = d.get("text") or ""
+                    if not text:
+                        continue
+                    r = rules.classify(text)
+                    if not r.get("ok"):
+                        continue
+                    clean = rules.strip_prefix(text).strip()
+                    if not clean:
+                        continue
+                    rec = {
+                        "uin": uin, "rowid": rid, "grp": gid,
+                        "gname": gnames.get(gid, str(gid)),
+                        "ts": ts_i, "sender": sender or "",
+                        "nick": _nick(group_db, gid, sender or ""),
+                        "text": clean, "score": r.get("score", 0),
+                    }
+                    with open(archive_path(), "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    recs[(uin, rid)] = rec
+                    affected.add(_fmt_ts(ts_i)[0])
+                    new_cnt += 1
+        ok = True
     except sqlite3.DatabaseError as exc:
         _log(f"扫描消息出错：{exc}")
         raise ScanDatabaseError(f"快照损坏：{exc}") from exc
     finally:
         con.close()
-        # 记录断点（每个账号独立）：即使中途失败也保存已处理到的位置
-        st.setdefault("accounts", {})[uin] = {"last_rowid": last_rowid}
-        _save_state(st)
+        if ok:
+            # 断点：扫描完成时刻；last_rowid 仅保留兼容字段
+            st.setdefault("accounts", {})[uin] = {
+                "last_rowid": max(last_rowid, max_rowid),
+                "last_scan_ts": int(time.time()),
+            }
+            _save_state(st)
 
     if affected:
         _rebuild_days(recs, affected, out_dir, order, formats or ["md"], on_log)
